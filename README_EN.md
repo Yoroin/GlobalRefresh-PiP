@@ -1,5 +1,10 @@
 <p align="center">
-  <img src="assets/app-icon.png" alt="Global Refresh PiP icon" width="96" height="96">
+  <a href="https://apps.apple.com/app/id6847932147"><img src="assets/app-icon-rounded.png" alt="GlobalRefresh" width="64" height="64"></a>
+</p>
+
+<p align="center">
+  <strong>GlobalRefresh is now on the App Store</strong><br>
+  <a href="https://apps.apple.com/app/id6847932147">Download on the App Store</a>
 </p>
 
 # Global Refresh PiP
@@ -7,8 +12,6 @@
 <h3>
   <a href="README.md">Simplified Chinese</a> | English | <a href="docs/IMPLEMENTATION.md">开发实现说明</a> | <a href="docs/IMPLEMENTATION_EN.md">Implementation Guide</a>
 </h3>
-
-> Continued development based on [CaiWanFeng/PiP](https://github.com/CaiWanFeng/PiP), maintained by [Yoroin](http://www.coolapk.com/u/3233328).
 
 Adds background keep-alive, a fully hidden floating window, and protection for coexistence with other Picture in Picture windows. An active PiP window can help supported ProMotion devices and some apps normally limited to around 80Hz reach adaptive refresh rates of up to 120Hz. Supports iOS 15–27.
 
@@ -20,7 +23,7 @@ Actual refresh rate, coexistence and background lifetime depend on the device, i
 
 ## Overview
 
-This project continues development on top of the original PiP sample by CaiWanFeng. The current version is maintained by Yoroin and focuses on:
+The current version is maintained by Yoroin and focuses on:
 
 - custom-height iOS Picture-in-Picture overlays
 - near-invisible docked PiP windows
@@ -275,14 +278,7 @@ Logs stay on the device and are not uploaded automatically. Review and redact pe
 
 ## Credits
 
-This project started from the original PiP demo by [CaiWanFeng/PiP](https://github.com/CaiWanFeng/PiP) and is continuously developed and maintained by Yoroin, adding high-refresh assistance, background keep-alive, full hiding, PiP coexistence protection, and UI and compatibility improvements. Thanks to CaiWanFeng for the original sample.
-
 - Original demo: [CaiWanFeng/PiP](https://github.com/CaiWanFeng/PiP)
-- Original author: CaiWanFeng
-- Current project: [Yoroin/GlobalRefresh-PiP](https://github.com/Yoroin/GlobalRefresh-PiP)
-- Subsequent feature development and maintenance: Yoroin
-
-If you develop, integrate, redistribute, or publish an app based on this project, retain attribution to CaiWanFeng for the original demo and Yoroin for subsequent development, along with the related project links. Clearly identify the source of the reused code; do not claim a project containing this code was entirely authored by you.
 
 ## Disclaimer
 

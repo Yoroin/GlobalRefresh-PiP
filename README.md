@@ -1,5 +1,10 @@
 <p align="center">
-  <img src="assets/app-icon.png" alt="全局高刷悬浮窗图标" width="96" height="96">
+  <a href="https://apps.apple.com/app/id6847932147"><img src="assets/app-icon-rounded.png" alt="GlobalRefresh" width="64" height="64"></a>
+</p>
+
+<p align="center">
+  <strong>GlobalRefresh 现已上架 App Store</strong><br>
+  <a href="https://apps.apple.com/app/id6847932147">前往 App Store 下载</a>
 </p>
 
 # 全局高刷悬浮窗
@@ -7,8 +12,6 @@
 <h3>
   简体中文 | <a href="README_EN.md">English</a> | <a href="docs/IMPLEMENTATION.md">开发实现说明</a> | <a href="docs/IMPLEMENTATION_EN.md">Implementation Guide</a>
 </h3>
-
-> 基于 [CaiWanFeng/PiP](https://github.com/CaiWanFeng/PiP) 继续开发，完善：[Yoroin](http://www.coolapk.com/u/3233328)。
 
 增加悬浮窗后台保活、完全隐藏及与其他画中画并存保护。启用悬浮窗后，可帮助 ProMotion 设备和原本限制在 80Hz 左右的 App 获得最高 120Hz 的自适应刷新率表现。适配 iOS 15–iOS 27。
 
@@ -22,7 +25,7 @@
 
 ## 说明
 
-本项目是在原版 PiP 示例基础上继续开发的修改版，原作者为 CaiWanFeng。当前版本由 Yoroin 完善，主要增加了后台保活、悬浮窗高度调节（可完全隐藏悬浮窗）、iOS 26 液态玻璃 UI 适配、低版本 iOS 兼容处理和调试日志功能。
+当前版本由 Yoroin 维护，支持后台保活、悬浮窗高度调节（可完全隐藏悬浮窗）、iOS 26 液态玻璃 UI、低版本 iOS 兼容和调试日志。
 
 请注意：
 
@@ -257,16 +260,9 @@ let pipController = AVPictureInPictureController(contentSource: contentSource)
 
 日志仅保存在本机，不会自动上传。分享前请检查并遮盖个人信息。
 
-## 致谢与署名
-
-本项目以 [CaiWanFeng/PiP](https://github.com/CaiWanFeng/PiP) 的原始 PiP Demo 为起点，由 Yoroin 持续开发与维护，逐步完善高刷辅助、后台保活、完全隐藏、画中画共存保护及界面与兼容适配。感谢 CaiWanFeng 提供原始示例。
+## 致谢
 
 - 原 Demo 项目：[CaiWanFeng/PiP](https://github.com/CaiWanFeng/PiP)
-- 原作者：CaiWanFeng
-- 当前项目：[Yoroin/GlobalRefresh-PiP](https://github.com/Yoroin/GlobalRefresh-PiP)
-- 后续功能开发与维护：Yoroin
-
-如果基于本项目继续开发、集成、分发或发布 App，请保留原始 Demo 作者 CaiWanFeng、后续开发者 Yoroin 及对应项目地址，明确所使用代码的来源。请勿将包含这些代码的项目声称为全部由自己原创。
 
 ## 免责声明
 
