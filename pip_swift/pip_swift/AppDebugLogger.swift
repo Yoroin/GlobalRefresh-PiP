@@ -367,7 +367,7 @@ enum AppDebugLogger {
         设备型号：\(deviceModelIdentifier)
         生成时间：\(beijingFormatter.string(from: Date())) 北京时间
         当前保活模式：\(KeepAliveModeText.current)
-        调试模式：\(isDebugModeEnabled ? "开启（详细记录）" : "关闭（仅轻量关键事件与低频采样）")
+        调试模式：\(isDebugModeEnabled ? "开启（详细记录）" : "关闭（保留共享的运行事件、帧间隔与低频采样）")
 
         \(recentRuntimeLogs.exportText(newestFirst: newestFirst))
 
@@ -922,49 +922,29 @@ enum MainThreadWatchdog {
 }
 
 enum FrameStutterMonitor {
-    private static let enabledKey = "pip.debug.frameStutterEnabled"
     private static let threshold: CFTimeInterval = 0.18
     private static let reportInterval: TimeInterval = 3
-    private static var displayLink: CADisplayLink?
+    private static weak var currentLink: CADisplayLink?
     private static var lastTimestamp: CFTimeInterval = 0
     private static var lastReport = Date.distantPast
-
-    static var isEnabled: Bool {
-        UserDefaults.standard.bool(forKey: enabledKey)
-    }
-
-    static func setEnabled(_ isEnabled: Bool) {
-        UserDefaults.standard.set(isEnabled, forKey: enabledKey)
-        isEnabled ? startIfNeeded() : stop()
-        AppDebugLogger.log("Frame stutter monitor \(isEnabled ? "enabled" : "disabled")")
-    }
+    private static var running = false
 
     static func startIfNeeded() {
-        guard isEnabled else { return }
-        DiagnosticsRuntimeState.startAppStateTracking()
-        DiagnosticsRuntimeState.refreshAppState()
-        DispatchQueue.main.async {
-            guard displayLink == nil else { return }
-            lastTimestamp = 0
-            lastReport = .distantPast
-
-            let link = CADisplayLink(target: FrameStutterTarget.shared, selector: #selector(FrameStutterTarget.step(_:)))
-            // BETA2 ANCHOR: 调试帧监控避开 tracking mode，避免监控本身影响滑动手感。
-            link.add(to: .main, forMode: .default)
-            displayLink = link
-            AppDebugLogger.log("Frame stutter monitor started")
-        }
+        running = true
     }
 
     static func stop() {
-        DispatchQueue.main.async {
-            displayLink?.invalidate()
-            displayLink = nil
-            lastTimestamp = 0
-        }
+        running = false
+        lastTimestamp = 0
     }
 
-    fileprivate static func handleStep(_ displayLink: CADisplayLink) {
+    // Observe the existing refresh driver instead of scheduling a second frame callback.
+    static func handleStep(_ displayLink: CADisplayLink) {
+        guard running else { return }
+        if currentLink !== displayLink {
+            currentLink = displayLink
+            lastTimestamp = 0
+        }
         guard lastTimestamp > 0 else {
             lastTimestamp = displayLink.timestamp
             return
@@ -980,7 +960,7 @@ enum FrameStutterMonitor {
 
         let expectedFrame = displayLink.targetTimestamp - displayLink.timestamp
         let label = DiagnosticsRuntimeState.isForegroundActive ? "UI帧间隔异常" : "后台UI帧间隔记录"
-        AppDebugLogger.log(
+        AppDebugLogger.logRuntime(
             String(
                 format: "%@：%.0fms，预期帧间隔约%.1fms | %@ | %@",
                 label,
@@ -990,14 +970,6 @@ enum FrameStutterMonitor {
                 DiagnosticsRuntimeState.snapshotText()
             )
         )
-    }
-}
-
-private final class FrameStutterTarget: NSObject {
-    static let shared = FrameStutterTarget()
-
-    @objc func step(_ displayLink: CADisplayLink) {
-        FrameStutterMonitor.handleStep(displayLink)
     }
 }
 
@@ -1276,7 +1248,7 @@ enum PerformanceDiagnosticsLogger {
 
 enum DebugDiagnosticsMonitor {
     static var isEnabled: Bool {
-        MainThreadWatchdog.isEnabled || PerformanceDiagnosticsLogger.isEnabled || FrameStutterMonitor.isEnabled
+        MainThreadWatchdog.isEnabled || PerformanceDiagnosticsLogger.isEnabled
     }
 
     static func setEnabled(_ isEnabled: Bool) {
@@ -1285,7 +1257,7 @@ enum DebugDiagnosticsMonitor {
             DiagnosticsRuntimeState.refreshAppState()
         }
         MainThreadWatchdog.setEnabled(isEnabled)
-        FrameStutterMonitor.setEnabled(isEnabled)
+        FrameStutterMonitor.startIfNeeded()
         PerformanceDiagnosticsLogger.setEnabled(isEnabled)
         if !isEnabled {
             DiagnosticsRuntimeState.stopAppStateTracking()

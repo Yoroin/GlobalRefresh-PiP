@@ -42,9 +42,15 @@ final class MetricKitLogger {
     func exportText() -> String { "METRICKIT" }
 }
 
+enum SelfSignedPolicy {
+    static let widgetInstalled = false
+}
+enum PiPRefreshRequestTrial { static let summary = "testPreset" }
+
 func runTests() throws {
     let report = DiagnosticsLogExporter.exportText()
     precondition(report.hasPrefix("NEWEST-EVENT"))
+    precondition(report.contains("widgetEmbedded=false, testPreset"))
     for section in ["LIGHTWEIGHT", "KEEPALIVE", "POWER", "METRICKIT"] {
         precondition(report.contains(section))
     }

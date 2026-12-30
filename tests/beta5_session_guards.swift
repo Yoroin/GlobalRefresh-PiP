@@ -10,6 +10,10 @@ enum AppDebugLogger {
     static func logRuntime(_ msg: String) {}
 }
 enum DiagnosticsRuntimeState { static func recordUserAction(_ msg: String) {} }
+enum PiPWidgetPublisher {
+    static var startupCompletions = 0
+    static func finishStartup() { startupCompletions += 1 }
+}
 final class Trial { func checkpoint(_ msg: String) {} }
 func run() {
     let vc = Harness(), old = AVPictureInPictureController()
@@ -20,8 +24,12 @@ func run() {
     vc.pictureInPictureController(old, failedToStartPictureInPictureWithError: e)
     vc.pictureInPictureController(old) { completions.append($0) }
     precondition(vc.events == 0 && vc.wantsPiPActive && vc.isPiPActiveForUI && completions == [false])
+    precondition(vc.traceEvents.isEmpty)
+    precondition(PiPWidgetPublisher.startupCompletions == 0)
     vc.pictureInPictureControllerWillStartPictureInPicture(current)
     vc.pictureInPictureController(current, failedToStartPictureInPictureWithError: e)
+    precondition(PiPWidgetPublisher.startupCompletions == 1)
+    precondition(vc.traceEvents == ["willStart", "failedToStart"] && vc.pipControlsTraceSessionID == nil)
     vc.pictureInPictureController(current) { completions.append($0) }
     precondition(vc.events == 3 && !vc.wantsPiPActive && !vc.isPiPActiveForUI && completions == [false, false])
     current.isPictureInPictureSuspended = true
@@ -42,6 +50,9 @@ func run() {
     print("PASS: suspended, transitioning and resumed PiP keep their session; confirmed inactivity still invalidates")
 }
 final class Harness {
+    var pipControlsTraceSessionID: UUID?
+    var traceEvents: [String] = []
+    func logPiPControlsTrace(_ event: String) { traceEvents.append(event) }
     var pipController: AVPictureInPictureController? = AVPictureInPictureController()
     let pipCoexistenceExperiment = Trial()
     var events = 0

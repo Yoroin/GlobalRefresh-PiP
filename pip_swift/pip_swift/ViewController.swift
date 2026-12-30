@@ -287,6 +287,17 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     private let pipCoexistenceExperiment = PiPCoexistenceExperiment()
     private var isStoppingMaintainedControls = false
     private weak var lastMaintainedControlsController: AVPictureInPictureController?
+    private weak var retiredNativeController: AVPictureInPictureController?
+    private var nativeRetirementReason: String?
+    private var lastStartedGeneration: Int?
+    private var pipControllerGeneration = 0
+    private var pipControlsSampleWorkItem: DispatchWorkItem?
+    private var pipControlsTraceSessionID: UUID? {
+        didSet {
+            pipControlsSampleWorkItem?.cancel()
+            pipControlsSampleWorkItem = nil
+        }
+    }
     private var isHiddenReferenceSession = false
     private let visibilityObserver = PiPVisibilityObserver()
     private var observedStashedOrUnderLock: Bool?
@@ -310,11 +321,19 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     }
 
     private func updateVisibilityDrivenContentRefresh(reason: String) {
+        if playerClock != nil { updatePlayerClock() }
         let paused = shouldPauseBackgroundRefreshForVisibilityTrial
-        if shouldPauseContentRefreshForVisibilityTrial {
+        if paused && lastVisibilityRefreshPause != true { clockOverlayView?.resetReadings() }
+        #if SELF_ISLAND
+        if #available(iOS 16.1, *), pipRuntimeStartedAt != nil {
+            SelfIsland.shared.visibilityChanged(hidden: isPiPVisuallyHidden)
+        }
+        #endif
+        if detectionOnly {
+            updateDetectionObserver()
+        } else if shouldPauseContentRefreshForVisibilityTrial {
             stopNativeContentRefresh()
             hiddenReferenceRenderView?.stop()
-            stopDisplayLinks()
             stopClockTimer()
         } else if usesIOS15NativeContentRefresh {
             updateNativeContentRefresh()
@@ -336,7 +355,16 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             installed = visibilityObserver.install(proxy: proxy) { [weak self, weak controller] value in
                 guard let self, let controller, self.pipController === controller,
                       controller.isPictureInPictureActive, !self.isStoppingPiP else { return }
+                let previous = self.observedStashedOrUnderLock
                 self.observedStashedOrUnderLock = value
+                if previous != value {
+                    self.logPiPControlsTrace("stashOrLock changed")
+                    if previous == true && !value {
+                        self.checkWidgetRecovery()
+                        self.samplePiPControls("unstashed")
+                        self.repairControlsAfterTransition("unstashed")
+                    }
+                }
                 self.updateVisibilityDrivenContentRefresh(reason: "private stashedOrUnderLock=\(value)")
             }
         } else {
@@ -355,44 +383,37 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     private var legacyCustomViewHeightConstraint: Constraint?
     private var customView: UIView!
     private var textView: UITextView!
-    private var clockLabel: UILabel!
     private var clockOverlayView: ClockOverlayView!
     private var pipContentTapGesture: UITapGestureRecognizer?
     private var videoCallContentController: UIViewController?
     private var hostingController: UIHostingController<PiPHomeView>?
-    private var scrollDisplayLink: CADisplayLink?
     private var nativeContentDisplayLink: CADisplayLink?
+    private var detectionOnly = !DemoFrameRatePreference.isHighRefreshEnabled
+    #if SELF_ISLAND
+    private var hiddenIslandTier: ClockTier?
+    private var lastIslandFrame = -Double.infinity
+    #endif
+    private var detectionObserver: CADisplayLink?
+    private var lastDetectionTick = 0.0
     private var nativeContentLastLogTimestamp: CFTimeInterval?
     private var nativeContentTickCount = 0
     private final class NativeContentTarget: NSObject {
         weak var owner: ViewController?
         init(owner: ViewController) { self.owner = owner }
         @objc func tick(_ link: CADisplayLink) { owner?.updateNativeContent(link) }
+        @objc func sample(_ link: CADisplayLink) { owner?.sampleDetection(link) }
     }
     private lazy var nativeContentTarget = NativeContentTarget(owner: self)
-    private var clockDisplayLink: CADisplayLink?
-    private var fpsProbeDisplayLink: CADisplayLink?
     private var playerLayerActivityDisplayLink: CADisplayLink?
+    private var playerClock: PlayerClockFeed?
+    private var playerClockVisible = false
+    private var playerClockSource: String?
+    private var hasPlayerClock: Bool { pipEngineRoute == .playerLayerGenerated && !isExtremeSilentModeEnabled }
     private var clockRenderTimer: Timer?
     private var pipRuntimeTimer: Timer?
-    private var lastScrollTimestamp: CFTimeInterval?
-    private var lastFPSProbeTimestamp: CFTimeInterval?
     private var lastPlayerLayerActivityNudgeAt: CFTimeInterval = 0
-    private var lastClockTimestamp: CFTimeInterval?
-    private var lastClockNetworkTimestamp: CFTimeInterval?
-    private var clockFrameCount = 0
-    private var pendingMeasuredPiPFPS: Int?
-    private var pendingMeasuredPiPFPSCount = 0
-    private var pendingMeasuredPiPFPSStartedAt: CFTimeInterval?
-    private var measuredPiPFPS: Int = 0
-    private var lastNetworkSample: NetworkTrafficSample?
-    private var currentNetworkSpeedText = "↑0B ↓0B"
-    private var lastClockOverlayTimeText = ""
-    private var lastClockOverlayFPSText = ""
-    private var lastClockOverlayNetworkText = ""
     private var lastClockRenderTick = -1
-    private var lastBackgroundClockDiagnosticsTimestamp: CFTimeInterval?
-    private var lastLoggedPiPSuspendedAtSide: Bool?
+    private var controlsRepair: DispatchWorkItem?
     private var windowsBeforePiPStart: Set<ObjectIdentifier> = []
     private var playerEndObserver: NSObjectProtocol?
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
@@ -424,6 +445,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     private var pendingShortcutPiPStopRetryRemaining = 0
     private var shouldStopPiPAfterCurrentTransition = false
     private var shouldHidePiPAfterShortcutStart = false
+    private var heightBeforeQuickHide: CGFloat?
     private var shouldResignForegroundAfterPiPClose = false
     private var isClosingPiPFromCustomContentTap = false
     private var windowsHiddenForPiPClose: [(window: UIWindow, alpha: CGFloat)] = []
@@ -442,8 +464,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     private var pipControlsStyleOverride: Int?
     private var isLegacyPlayerLayerFallbackActive = false
     private var isCompactPiPStyle = true
-    private let clockFPSMeasureInterval: CFTimeInterval = 0.8
-    private let clockNetworkMeasureInterval: CFTimeInterval = 1.0
     private var isLoadingHomePreferences = false
     private var hasPreparedPiPInfrastructure = false
     private var wantsPiPActive = false
@@ -461,18 +481,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     private var isSettingsExpanded = false {
         didSet {
             guard oldValue != isSettingsExpanded else { return }
-            updateHomeView()
-        }
-    }
-    private var prefersTextScrolling = true
-    private var isScrollingEnabled = true {
-        didSet {
-            guard oldValue != isScrollingEnabled else { return }
-            if !isLoadingHomePreferences && !isClockModeEnabled {
-                prefersTextScrolling = isScrollingEnabled
-                UserDefaults.standard.set(isScrollingEnabled, forKey: userDefaultsScrollingEnabledKey)
-            }
-            hiddenReferenceRenderView?.setTextScrollingEnabled(isScrollingEnabled)
             updateHomeView()
         }
     }
@@ -506,15 +514,8 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             updateHomeView()
         }
     }
-    private var isClockModeEnabled = false {
-        didSet {
-            guard oldValue != isClockModeEnabled else { return }
-            if !isLoadingHomePreferences {
-                UserDefaults.standard.set(isClockModeEnabled, forKey: userDefaultsClockModeEnabledKey)
-            }
-            configureRunningText()
-            updateHomeView()
-        }
+    private var isClockModeEnabled: Bool {
+        isClockModeFeatureEnabled && !shouldUsePlayerLayerPiPCompatibility && !isExtremeSilentModeEnabled
     }
     private var isDarkModeForced = AppAppearancePreference.isDarkModeForced {
         didSet {
@@ -621,15 +622,26 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             updateHomeView()
         }
     }
-    private lazy var clockFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "HH:mm:ss.S"
-        return formatter
-    }()
-
     private let textPiPWidth: CGFloat = 300
-    private let clockPiPWidth: CGFloat = 200
+    private var clockResizeRevision: UInt = 0
+    private enum ClockRecovery { case idle, stopping, waitingForActive, reopening }
+    private var clockRecovery = ClockRecovery.idle
+    private var clockReference: ClockSizeReference?
+    private var pendingStandardCheck: UInt?
+    private var deferredClockSize: (CGSize, ClockResizeAction)?
+
+    private var canCorrectClock: Bool {
+        shouldRenderClockMode && UIApplication.shared.applicationState == .active
+            && UIApplication.shared.isProtectedDataAvailable && pipSourceView?.window != nil
+            && pendingPiPEngineRouteAfterStop == nil && !isClosingPiPFromCustomContentTap
+    }
+
+    private func cancelClockCorrection() {
+        clockResizeRevision &+= 1
+        pendingStandardCheck = nil
+        deferredClockSize = nil
+        clockRecovery = .idle
+    }
     private var isClockModeFeatureEnabled: Bool {
         if #available(iOS 26.0, *) {
             return true
@@ -637,7 +649,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         return false
     }
     private let defaultPiPHeight: CGFloat = 120
-    private let compactPiPHeight: CGFloat = 44
+    private let compactPiPHeight = ClockSizeDraft.defaultSize.height
     private let minPiPHeight: CGFloat = 0.1
     private let playerLayerHiddenSurfaceHeight: CGFloat = 1
     private let playerLayerDefaultPiPHeight: CGFloat = 22
@@ -658,12 +670,9 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         ReferenceIPAVideoPreset(resourceName: "fc_ref_30_1", widthRatio: 30, heightRatio: 1),
         ReferenceIPAVideoPreset(resourceName: "fc_ref_50_1", widthRatio: 50, heightRatio: 1)
     ]
-    private let userDefaultsScrollingEnabledKey = "pip.home.scrollingEnabled"
     private let userDefaultsRememberPiPHeightKey = "pip.home.rememberPiPHeight"
-    private let userDefaultsClockModeEnabledKey = "pip.home.clockModeEnabled"
-    private let userDefaultsClockModeDefaultMigrationKey = "pip.home.clockModeDefaultMigration.v1"
-    private let userDefaultsClockModeDefaultTextMigrationKey = "pip.home.clockModeDefaultMigration.v2.textDefault"
     private let userDefaultsPiPHeightKey = "pip.home.rememberedPiPHeight"
+    private let videoCallHeightKey = "pip.home.videoCallHeight"
     private let userDefaultsPiPRuntimeStartedAtKey = "pip.home.runtimeStartedAt"
     private let userDefaultsPiPRuntimeDurationKey = "pip.home.runtimeDuration"
     private let userDefaultsPiPRuntimeWasActiveKey = "pip.home.runtimeWasActive"
@@ -686,7 +695,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         return CGSize(width: currentPiPWidth, height: effectivePiPSurfaceHeight)
     }
     private var currentPiPWidth: CGFloat {
-        shouldRenderClockMode ? clockPiPWidth : textPiPWidth
+        shouldRenderClockMode ? ClockWindowPreset.size(for: clampedPiPHeight).width : textPiPWidth
     }
     private var clampedPiPHeight: CGFloat {
         return clampedHeight(pipHeight)
@@ -723,10 +732,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         return pipController.isPictureInPictureSuspended
     }
     private var shouldRenderClockMode: Bool {
-        isClockModeFeatureEnabled && isClockModeEnabled && !shouldUsePlayerLayerPiPCompatibility && !isPiPVisuallyHidden
-    }
-    private var isClockModeAvailableForUI: Bool {
-        isClockModeFeatureEnabled
+        isClockModeEnabled && !isPiPVisuallyHidden
     }
     private var pipStatusColor: UIColor {
         isPiPRuntimeActive ? .systemBlue : .secondaryLabel
@@ -782,6 +788,26 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         AppDebugLogger.trimOnLaunch()
         AppDebugLogger.registerBackgroundFlush()
         AppDebugLogger.logRuntime("Home viewDidLoad; new process/page initialization, not proof of termination cause")
+        #if SELF_ISLAND
+        if #available(iOS 16.1, *), SelfSignedPolicy.widgetInstalled {
+            SelfIsland.shared.readHz = { [weak self] in
+                guard let self else { return nil }
+                if !self.isPiPVisuallyHidden { return self.clockOverlayView?.currentHz }
+                guard !self.visibilityProtectedDataUnavailable, CACurrentMediaTime() - self.lastIslandFrame < 1 else { return nil }
+                return self.hiddenIslandTier?.current
+            }
+            SelfIsland.shared.hiddenRateDemandChanged = { [weak self] requested in
+                guard let self else { return }
+                self.hiddenIslandTier = requested ? ClockTier(maximum: UIScreen.main.maximumFramesPerSecond) : nil
+                self.lastIslandFrame = -.infinity
+                if self.detectionOnly { self.updateDetectionObserver() }
+                AppDebugLogger.logRuntime("Island hidden rate requested=\(requested)")
+            }
+            SelfIsland.shared.rateAvailabilityChanged = { [weak self] in self?.publishCurrentWidget(transition: false) }
+            SelfIsland.shared.isSuspended = { [weak self] in self?.isPiPSuspendedAtSide ?? false }
+            SelfIsland.shared.appear()
+        }
+        #endif
         PowerUsageLogger.markLaunch()
         KeepAliveNotificationTester.sanitizeOnLaunch()
         let keepAliveInterruptionNotice = KeepAliveLogger.markAppLaunch()
@@ -791,6 +817,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         let retiredCoexistenceKeys = PiPCoexistencePreferences.migrate()
         AppDebugLogger.logCritical("Coexistence preference audit: removedRetiredKeys=\(retiredCoexistenceKeys), route=\(pipEngineRoute.rawValue), policy=\(currentKeepAlivePolicy.diagnosticsName); height/mode/user settings preserved; contentType is runtime-only, not a disk cache")
         loadPiPRuntimeState()
+        PiPWidgetPublisher.publish(pipRuntimeStartedAt, coldRecovery: true)
         setupSwiftUI()
         lastObservedSystemAppearance = currentSystemAppearance
         startSystemAppearanceFollowTimerIfNeeded()
@@ -807,9 +834,16 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(handleEnterForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
+        PiPWidgetPublisher.listen()
+        NotificationCenter.default.addObserver(self, selector: #selector(widgetSceneDisconnected(_:)), name: UIScene.didDisconnectNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshWidgetOnDemand), name: .selfWidgetProbe, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(confirmTimeline), name: .selfTimelineProbe, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(confirmTimeline), name: .selfControlProbe, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(finishWidgetsOnExit), name: UIApplication.willTerminateNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleProtectedDataWillBecomeUnavailable), name: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleProtectedDataDidBecomeAvailable), name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleKeepAliveModeDidChange), name: Self.iOS26KeepAliveModeDidChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshDetectionMode), name: DemoFrameRatePreference.didChangeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleFrameRatePreferenceDidChange), name: FrameRatePreference.didChangeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleLanguageDidChange), name: L10n.languageDidChangeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleRefreshRequestTrialChanged), name: PiPRefreshRequestTrial.didChangeNotification, object: nil)
@@ -869,7 +903,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         pendingShortcutPiPStartRetry?.cancel()
         cancelShortcutPiPStopRetry()
         hasPrimedPlayerLayerPiPStart = false
-        stopDisplayLinks()
         stopClockTimer()
         endBackgroundTask()
     }
@@ -895,9 +928,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             pipStoppedAtLabel: L10n.text("上次关闭时间：", "Last stopped: "),
             pipRuntimeStartedAt: pipRuntimeStartedAt,
             overlayResetToken: overlayResetToken,
-            isScrollingEnabled: isScrollingEnabled,
-            isClockModeEnabled: isClockModeEnabled,
-            isClockModeAvailable: isClockModeAvailableForUI,
             isDarkModeForced: isDarkModeForced,
             isCurrentAppearanceDark: isCurrentAppearanceDark,
             isPiPStoppedNotificationEnabled: isPiPStoppedNotificationEnabled,
@@ -914,10 +944,10 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             onTogglePiP: { [weak self] in self?.togglePiP() },
             onStartAndHidePiP: { [weak self] in self?.startPiPAndHideFromHome() },
             onShowTutorial: { [weak self] in self?.presentTutorial() },
+            onShowRefreshComparison: { [weak self] in self?.presentRefreshComparison() },
+            onShowSelfTool: { [weak self] in self?.presentSelfTool($0) },
             onToggleStyle: { [weak self] in self?.togglePiPStyle() },
             onCustomizeHeight: { [weak self] in self?.presentPiPHeightEditor() },
-            onToggleScrolling: { [weak self] in self?.toggleScrolling() },
-            onSetClockMode: { [weak self] newValue in self?.setClockMode(newValue) },
             onToggleAppearanceMode: { [weak self] in self?.toggleAppearanceMode() },
             onSetPiPStoppedNotificationEnabled: { [weak self] newValue in self?.setPiPStoppedNotificationEnabled(newValue) },
             onSetBackgroundInterruptionNotificationEnabled: { [weak self] newValue in self?.setBackgroundInterruptionNotificationEnabled(newValue) },
@@ -982,9 +1012,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             pipStoppedAtLabel: L10n.text("上次关闭时间：", "Last stopped: "),
             pipRuntimeStartedAt: pipRuntimeStartedAt,
             overlayResetToken: overlayResetToken,
-            isScrollingEnabled: isScrollingEnabled,
-            isClockModeEnabled: isClockModeEnabled,
-            isClockModeAvailable: isClockModeAvailableForUI,
             isDarkModeForced: isDarkModeForced,
             isCurrentAppearanceDark: isCurrentAppearanceDark,
             isPiPStoppedNotificationEnabled: isPiPStoppedNotificationEnabled,
@@ -1001,10 +1028,10 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             onTogglePiP: { [weak self] in self?.togglePiP() },
             onStartAndHidePiP: { [weak self] in self?.startPiPAndHideFromHome() },
             onShowTutorial: { [weak self] in self?.presentTutorial() },
+            onShowRefreshComparison: { [weak self] in self?.presentRefreshComparison() },
+            onShowSelfTool: { [weak self] in self?.presentSelfTool($0) },
             onToggleStyle: { [weak self] in self?.togglePiPStyle() },
             onCustomizeHeight: { [weak self] in self?.presentPiPHeightEditor() },
-            onToggleScrolling: { [weak self] in self?.toggleScrolling() },
-            onSetClockMode: { [weak self] newValue in self?.setClockMode(newValue) },
             onToggleAppearanceMode: { [weak self] in self?.toggleAppearanceMode() },
             onSetPiPStoppedNotificationEnabled: { [weak self] newValue in self?.setPiPStoppedNotificationEnabled(newValue) },
             onSetBackgroundInterruptionNotificationEnabled: { [weak self] newValue in self?.setBackgroundInterruptionNotificationEnabled(newValue) },
@@ -1025,31 +1052,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         isLoadingHomePreferences = true
         defer { isLoadingHomePreferences = false }
 
-        if UserDefaults.standard.object(forKey: userDefaultsScrollingEnabledKey) != nil {
-            prefersTextScrolling = UserDefaults.standard.bool(forKey: userDefaultsScrollingEnabledKey)
-        }
-
-        if isClockModeFeatureEnabled {
-            if !UserDefaults.standard.bool(forKey: userDefaultsClockModeDefaultMigrationKey) {
-                UserDefaults.standard.set(true, forKey: userDefaultsClockModeDefaultMigrationKey)
-                UserDefaults.standard.set(false, forKey: userDefaultsClockModeEnabledKey)
-                isClockModeEnabled = false
-            } else if !UserDefaults.standard.bool(forKey: userDefaultsClockModeDefaultTextMigrationKey),
-                      UserDefaults.standard.bool(forKey: userDefaultsClockModeEnabledKey) {
-                UserDefaults.standard.set(true, forKey: userDefaultsClockModeDefaultTextMigrationKey)
-                UserDefaults.standard.set(false, forKey: userDefaultsClockModeEnabledKey)
-                isClockModeEnabled = false
-            } else {
-                UserDefaults.standard.set(true, forKey: userDefaultsClockModeDefaultTextMigrationKey)
-                isClockModeEnabled = UserDefaults.standard.object(forKey: userDefaultsClockModeEnabledKey) == nil
-                    ? false
-                    : UserDefaults.standard.bool(forKey: userDefaultsClockModeEnabledKey)
-            }
-        } else {
-            isClockModeEnabled = false
-            UserDefaults.standard.set(false, forKey: userDefaultsClockModeEnabledKey)
-        }
-        isScrollingEnabled = isClockModeEnabled ? false : prefersTextScrolling
         isDarkModeForced = AppAppearancePreference.isDarkModeForced
         isPiPStoppedNotificationEnabled = KeepAliveNotificationTester.isPiPStoppedNotificationEnabled
         KeepAliveNotificationTester.isBackgroundProbeEnabled = false
@@ -1103,11 +1105,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
                 saveCurrentPiPHeightPreference()
             }
         }
-        if pipEngineRoute.usesPlayerLayer, isClockModeEnabled {
-            isClockModeEnabled = false
-            UserDefaults.standard.set(false, forKey: userDefaultsClockModeEnabledKey)
-            isScrollingEnabled = prefersTextScrolling
-        }
     }
 
     private func loadPiPRuntimeState() {
@@ -1118,17 +1115,11 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             let timestamp = defaults.double(forKey: userDefaultsPiPRuntimeStartedAtKey)
             if timestamp > 0 {
                 let detectedStopDate = Date()
-                let lastConfirmedDate = runtimeLastConfirmedDate(
-                    defaults: defaults,
-                    fallback: KeepAliveLogger.lastHeartbeatDate ?? Date(timeIntervalSince1970: timestamp)
-                )
-                let estimatedStopDate = estimatedPiPRuntimeStopDate(
-                    defaults: defaults,
-                    lastConfirmedAt: lastConfirmedDate,
-                    detectedAt: detectedStopDate
-                )
-                pipRuntimeDuration = max(0, lastConfirmedDate.timeIntervalSince1970 - timestamp)
-                pipRuntimeStoppedAtText = formattedStopTime(estimatedStopDate)
+                let start = Date(timeIntervalSince1970: timestamp)
+                let lastConfirmedDate = runtimeLastConfirmedDate(start: start, detectedAt: detectedStopDate)
+                pipRuntimeDuration = lastConfirmedDate.timeIntervalSince(start)
+                SessionArchive.shared.finish(start: start, end: lastConfirmedDate, interrupted: true, estimated: true)
+                pipRuntimeStoppedAtText = formattedStopTime(lastConfirmedDate)
                 defaults.set(pipRuntimeStoppedAtText, forKey: userDefaultsPiPRuntimeStoppedAtTextKey)
                 defaults.set(lastConfirmedDate.timeIntervalSince1970, forKey: userDefaultsPiPRuntimeLastConfirmedAtKey)
                 defaults.set(pipRuntimeDuration, forKey: userDefaultsPiPRuntimeDurationKey)
@@ -1143,19 +1134,11 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         pipRuntimeDuration = lastDuration
     }
 
-    private func runtimeLastConfirmedDate(defaults: UserDefaults, fallback: Date) -> Date {
-        let timestamp = defaults.double(forKey: userDefaultsPiPRuntimeLastConfirmedAtKey)
-        guard timestamp > 0 else { return fallback }
-        return Date(timeIntervalSince1970: timestamp)
-    }
-
-    private func estimatedPiPRuntimeStopDate(
-        defaults: UserDefaults,
-        lastConfirmedAt: Date,
-        detectedAt: Date
-    ) -> Date {
-        // A missed heartbeat has no guaranteed deadline when iOS suspends the app.
-        return min(detectedAt, lastConfirmedAt)
+    private func runtimeLastConfirmedDate(start: Date, detectedAt: Date) -> Date {
+        let timestamp = UserDefaults.standard.double(forKey: userDefaultsPiPRuntimeLastConfirmedAtKey)
+        return SessionArchive.interruptedEnd(start: start, detectedAt: detectedAt,
+                                             checkpoint: Date(timeIntervalSince1970: timestamp),
+                                             heartbeat: KeepAliveLogger.lastHeartbeatDate)
     }
 
     private func syncPiPRuntimeDisplayState() {
@@ -1319,16 +1302,13 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         cancelDelayedPiPHideCountdown(reason: "切换悬浮窗底层")
         if !route.usesPlayerLayer {
             isExtremeSilentModeEnabled = false
-        } else {
-            isClockModeEnabled = false
-            UserDefaults.standard.set(false, forKey: userDefaultsClockModeEnabledKey)
-            isScrollingEnabled = prefersTextScrolling
         }
-        pipHeight = route.usesPlayerLayer ? playerLayerDefaultPiPHeight : compactPiPHeight
-        isCompactPiPStyle = !route.usesPlayerLayer
-        if remembersPiPHeight {
-            saveCurrentPiPHeightPreference()
+        if remembersPiPHeight && !pipEngineRoute.usesPlayerLayer {
+            UserDefaults.standard.set(Double(clampedPiPHeight), forKey: videoCallHeightKey)
         }
+        let videoHeight = remembersPiPHeight ? UserDefaults.standard.object(forKey: videoCallHeightKey) as? NSNumber : nil
+        pipHeight = route.usesPlayerLayer ? playerLayerDefaultPiPHeight : CGFloat(videoHeight?.doubleValue ?? Double(compactPiPHeight))
+        isCompactPiPStyle = abs(pipHeight - compactPiPHeight) < 0.5
         UIView.performWithoutAnimation {
             videoCallContentController?.preferredContentSize = currentPiPSize
             updatePiPSourceGeometry()
@@ -1345,6 +1325,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         isLegacyPlayerLayerFallbackActive = false
         playerLayerPiPStartAudioMode = .defaultStartupMode
         pipEngineRoute = route
+        if remembersPiPHeight { saveCurrentPiPHeightPreference() }
         AppDebugLogger.log("PiP route changed: \(route.diagnosticsName)")
         updateDiagnosticsPiPState()
         updateHomeView()
@@ -1432,30 +1413,19 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
 
     private func applyExtremeSilentModeIfNeeded(reason: String) {
         guard isExtremeSilentModeEnabled else { return }
-        stopDisplayLinks()
         stopClockTimer()
         BackgroundTaskManager.shared.forceStopAndDeactivate()
         PowerUsageLogger.markKeepAliveStop()
         DebugDiagnosticsMonitor.setEnabled(false)
-        if isClockModeEnabled {
-            isClockModeEnabled = false
-        }
-        if isScrollingEnabled {
-            isScrollingEnabled = false
-        }
-        currentNetworkSpeedText = ""
         AppDebugLogger.log("Extreme silent mode applied: \(reason)")
     }
 
     private func applyContentExtremeModeIfNeeded(reason: String) {
         guard isContentExtremeModeEnabled else { return }
-        stopDisplayLinks()
         stopClockTimer()
         BackgroundTaskManager.shared.forceStopAndDeactivate()
         PowerUsageLogger.markKeepAliveStop()
         DebugDiagnosticsMonitor.setEnabled(false)
-        currentNetworkSpeedText = ""
-        measuredPiPFPS = 0
         AppDebugLogger.log("Content extreme mode applied: \(reason)")
         guard pipController?.isPictureInPictureActive == true || isPiPTransitioning else { return }
         configureRunningText()
@@ -1482,6 +1452,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     }
 
     func stopForFullDataReset() {
+        retireNativeController(reason: "full data reset")
         cancelBackingVideoJob()
         wantsPiPActive = false
         isPiPActiveForUI = false
@@ -1496,7 +1467,11 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     }
 
     private func saveCurrentPiPHeightPreference() {
+        guard heightBeforeQuickHide == nil else { return }
         UserDefaults.standard.set(Double(clampedPiPHeight), forKey: userDefaultsPiPHeightKey)
+        if !shouldUsePlayerLayerPiPCompatibility {
+            UserDefaults.standard.set(Double(clampedPiPHeight), forKey: videoCallHeightKey)
+        }
     }
 
     private func clampedHeight(_ height: CGFloat) -> CGFloat {
@@ -1523,9 +1498,143 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         AppDebugLogger.log("PlayerLayer normal start promoted minimum height to \(formattedHeight(playerLayerDefaultPiPHeight)): \(reason)")
     }
 
+    private var legacyRetryHeight: CGFloat?
+    private var widgetRetry: DispatchWorkItem?
+    private var widgetSourceScene: String?
+    private var widgetRecovery = WidgetRecovery()
+    private let lockedWindowPulse = LockedWindowPulse()
+    private var nextWidgetFrameCheck = 0.0
+
+    private var widgetActive: Bool {
+        !widgetRecovery.closed && !visibilityProtectedDataUnavailable && pipRuntimeStartedAt != nil && !isStoppingPiP && pipController?.isPictureInPictureActive == true
+            && pipController?.isPictureInPictureSuspended == false && !isPiPSuspendedAtSide && UIApplication.shared.isProtectedDataAvailable
+    }
+
+    private func publishCurrentWidget(transition: Bool = true, recoveryReason: String? = nil, heartbeat: Bool = false) {
+        guard PiPWidgetPublisher.enabled, !widgetRecovery.closed, let start = pipRuntimeStartedAt,
+              !visibilityProtectedDataUnavailable, UIApplication.shared.isProtectedDataAvailable,
+              !isStoppingPiP, pipController?.isPictureInPictureActive == true else { return }
+        let active = widgetActive
+        let paused = isPiPSuspendedAtSide
+        guard active || paused else { return }
+        let now = Date()
+        let recovery = widgetRecovery.published(at: now, active: active)
+        // Report a confirmed pause on unlock, but leave recovery pending until PiP resumes.
+        let reason = active ? (recoveryReason ?? recovery?.rawValue) : nil
+        PiPWidgetPublisher.publish(start, suspended: paused, transition: transition || reason != nil, at: now,
+                                   heartbeat: heartbeat && active)
+        guard let reason else { return }
+        AppDebugLogger.logRuntime("Widget recovery: \(reason)")
+        scheduleWidgetRetry(start, reason: reason)
+        #if SELF_ISLAND
+        if #available(iOS 16.1, *) { SelfIsland.shared.recoverNetwork() }
+        #endif
+    }
+
+    private func cancelWidgetRetry() {
+        widgetRetry?.cancel()
+        widgetRetry = nil
+        widgetRecovery.pendingStartupHandoff = false
+    }
+
+    private func scheduleWidgetRetry(_ start: Date, reason: String) {
+        cancelWidgetRetry()
+        guard PiPWidgetPublisher.enabled, let controller = pipController else { return }
+        widgetRecovery.pendingStartupHandoff = reason == "startup" && UIApplication.shared.applicationState != .background
+        let retry = DispatchWorkItem { [weak self, weak controller] in
+            guard let self else { return }
+            self.widgetRetry = nil
+            self.widgetRecovery.pendingStartupHandoff = false
+            guard let controller, self.pipController === controller,
+                  self.pipRuntimeStartedAt == start, self.widgetActive,
+                  self.widgetRecovery.canRetry(at: Date()) else { return }
+            self.publishCurrentWidget()
+            AppDebugLogger.logRuntime("Widget retry: \(reason)")
+        }
+        widgetRetry = retry
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: retry)
+    }
+
+    private func checkWidgetRecovery(frameTime: TimeInterval? = nil) {
+        guard PiPWidgetPublisher.enabled, pipRuntimeStartedAt != nil else { return }
+        if visibilityProtectedDataUnavailable {
+            guard !widgetRecovery.closed, !isStoppingPiP, lockedWindowPulse.shouldProbeUnlock(),
+                  UIApplication.shared.isProtectedDataAvailable, pipController?.isPictureInPictureActive == true else { return }
+            AppDebugLogger.logRuntime("Widget unlock recovered by PiP callback")
+            handleProtectedDataDidBecomeAvailable()
+            return
+        }
+        if let frameTime {
+            guard widgetRecovery.pendingUnlock || frameTime >= nextWidgetFrameCheck
+                    || nextWidgetFrameCheck - frameTime > 1 else { return }
+            nextWidgetFrameCheck = frameTime + 1
+        }
+        guard widgetActive, let action = widgetRecovery.check(at: Date(), frame: frameTime != nil) else { return }
+        if action == .heartbeat {
+            publishCurrentWidget(transition: false, heartbeat: true)
+        } else {
+            publishCurrentWidget(recoveryReason: action.rawValue)
+        }
+    }
+
+    func applyControlRequest(_ target: Bool) -> Bool {
+        guard !isPiPTransitioning, !isStoppingPiP else { return false }
+        let active = pipController?.isPictureInPictureActive == true
+        AppDebugLogger.logRuntime("Control Center: target=\(target), active=\(active)")
+        if active == target {
+            if active { publishCurrentWidget() } else { PiPWidgetPublisher.publish(nil) }
+        } else if target {
+            startQuickHiddenPiP()
+        } else {
+            togglePiP()
+        }
+        return true
+    }
+
+    private func toggleFromControlLink() -> Bool {
+        applyControlRequest(pipController?.isPictureInPictureActive != true)
+    }
+
+    // A quick hidden session must not replace the height used by the normal widget.
+    private func startQuickHiddenPiP() {
+        guard !isStoppingPiP, !isPiPTransitioning || wantsPiPActive else { return }
+        if heightBeforeQuickHide == nil, !shouldUsePlayerLayerPiPCompatibility {
+            heightBeforeQuickHide = clampedPiPHeight
+        }
+        startPiPFromShortcut(shouldHideAfterStart: true)
+        if !isPiPTransitioning && !wantsPiPActive && pipController?.isPictureInPictureActive != true {
+            restoreQuickHideHeight()
+        }
+    }
+
+    private func restoreQuickHideHeight() {
+        guard let height = heightBeforeQuickHide else { return }
+        heightBeforeQuickHide = nil
+        if height != clampedPiPHeight {
+            commitPiPHeight(height, remember: false)
+        }
+    }
+
     private func beginPiPRuntimeSession() {
+        guard pipRuntimeStartedAt == nil else { return }
+        if let height = legacyRetryHeight, !shouldUsePlayerLayerPiPCompatibility {
+            legacyRetryHeight = nil
+            commitPiPHeight(height)
+        }
+        SessionArchive.shared.begin(route: shouldUsePlayerLayerPiPCompatibility ? "PlayerLayer" : "VideoCall")
+        AppDebugLogger.logCritical("Session started: route=\(pipEngineRoute.rawValue), height=\(clampedPiPHeight), clock=\(isClockModeEnabled || playerClockVisible), detection=\(detectionOnly), \(PiPRefreshRequestTrial.summary)")
         let start = Date()
         pipRuntimeStartedAt = start
+        #if SELF_ISLAND
+        if #available(iOS 16.1, *) { SelfIsland.shared.overlayChanged(start, hidden: isPiPVisuallyHidden) }
+        #endif
+        // Both didStart and the confirmed-active watchdog reach this session once.
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        widgetRecovery = WidgetRecovery()
+        widgetSourceScene = viewIfLoaded?.window?.windowScene?.session.persistentIdentifier
+        nextWidgetFrameCheck = 0
+        publishCurrentWidget()
+        scheduleWidgetRetry(start, reason: "startup")
         pipRuntimeDuration = 0
         pipRuntimeStoppedAtText = normalizedStoredPiPRuntimeStoppedAtText()
         let defaults = UserDefaults.standard
@@ -1542,12 +1651,26 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         updateHomeView()
     }
 
-    private func finishPiPRuntimeSession(stoppedAt: Date = Date(), detectedAt: Date? = nil) {
+    private func finishPiPRuntimeSession(stoppedAt: Date = Date(), detectedAt: Date? = nil, interrupted: Bool = false) {
+        cancelClockCorrection()
+        clockReference = nil
         stopPiPRuntimeTimer()
+        clockOverlayView?.resetReadings()
         if let pipRuntimeStartedAt {
             pipRuntimeDuration = max(0, stoppedAt.timeIntervalSince(pipRuntimeStartedAt))
+            SessionArchive.shared.finish(start: pipRuntimeStartedAt, end: stoppedAt,
+                                         interrupted: interrupted || detectedAt != nil, estimated: detectedAt != nil)
+            AppDebugLogger.logCritical("Session ended: duration=\(Int(pipRuntimeDuration)), unexpected=\(interrupted), estimated=\(detectedAt != nil)")
         }
+        let wasPublished = widgetRecovery.closed && pipRuntimeStartedAt != nil
+        finishWidgetsOnExit()
+        if wasPublished { PiPWidgetPublisher.reloadStatus() }
+        widgetSourceScene = nil
         pipRuntimeStartedAt = nil
+        if pendingShortcutPiPStartRetry == nil { restoreQuickHideHeight() }
+        #if SELF_ISLAND
+        if #available(iOS 16.1, *) { SelfIsland.shared.overlayChanged(nil) }
+        #endif
         pipRuntimeStoppedAtText = formattedStopTime(stoppedAt)
         let defaults = UserDefaults.standard
         defaults.set(false, forKey: userDefaultsPiPRuntimeWasActiveKey)
@@ -1579,9 +1702,11 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
 
     private func startPiPRuntimeTimerIfNeeded() {
         guard pipRuntimeTimer == nil else { return }
-        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+        let interval: TimeInterval = 1
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             self?.tickPiPRuntimeTimer()
         }
+        timer.tolerance = interval * 0.05
         RunLoop.main.add(timer, forMode: .common)
         pipRuntimeTimer = timer
     }
@@ -1598,6 +1723,9 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         }
         pipRuntimeDuration = max(0, Date().timeIntervalSince(pipRuntimeStartedAt))
         recordPiPRuntimeHealthCheckpoint()
+        if detectionOnly, canObserveDetection, CACurrentMediaTime() - lastDetectionTick >= 1.5 {
+            clockOverlayView?.render(at: Date())
+        }
         guard UIApplication.shared.applicationState == .active,
               isViewLoaded, view.window != nil,
               tabBarController?.selectedViewController === self else { return }
@@ -1614,11 +1742,10 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             "transition=\(isPiPTransitioning)",
             "height=\(formattedHeight(clampedPiPHeight))",
             "width=\(Int(currentPiPWidth))pt",
-            "scroll=\(isScrollingEnabled)",
-            "clock=\(isClockModeEnabled)",
+            "clock=\(isClockModeEnabled || playerClockVisible)",
             "silent=\(isExtremeSilentModeEnabled)",
             "hideDocked=\(hidesPiPWhenDocked)",
-            "render=\(shouldRenderClockMode ? "clock" : "text")",
+            "render=\(playerClock != nil ? (playerClockVisible ? "playerClock" : "playerPaused") : (shouldRenderClockMode ? "clock" : "text"))",
             "route=\(pipEngineRoute.diagnosticsName)",
             "mode=\(currentKeepAlivePolicy.diagnosticsName)",
             "lockAudioBoost=\(isLockScreenAudioBoostActive)"
@@ -1659,7 +1786,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             "content=\(viewDiagnosticsText(contentView))",
             "custom=\(viewDiagnosticsText(customView))",
             "text=\(viewDiagnosticsText(textView))",
-            "clock=\(viewDiagnosticsText(clockLabel))",
+            "clock=\(viewDiagnosticsText(clockOverlayView))",
             "hiddenProbe=\(isHiddenReferenceSession ? PiPHiddenReferenceOptions.summary + ";" + (hiddenReferenceRenderView?.diagnosticSummary ?? "none") : "disabled")",
             "visibilityTrial=\(PiPVisibilityRefreshPolicy.isEnabled),group=B,pauseContent=\(shouldPauseContentRefreshForVisibilityTrial),privateStashOrLock=\(observedStashedOrUnderLock.map(String.init) ?? "unknown"),protectedDataUnavailable=\(visibilityProtectedDataUnavailable),nativeContentLink=\(nativeContentDisplayLink != nil)",
             "playerLayer=\(layerDiagnosticsText(playerLayer))"
@@ -1812,7 +1939,23 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
 
     private var needsHiddenReferenceInfrastructureRefresh: Bool {
         pipController?.isPictureInPictureActive != true && !isPiPTransitioning
-            && isHiddenReferenceRequested != isHiddenReferenceSession
+            && (isHiddenReferenceRequested != isHiddenReferenceSession || needsFreshNativeController)
+    }
+
+    private func retireNativeController(reason: String) {
+        guard #available(iOS 16.0, *), usesIOS15NativeContentRefresh, !isHiddenReferenceSession,
+              let controller = pipController, !controller.isPictureInPictureActive,
+              !controller.isPictureInPictureSuspended, controller !== retiredNativeController else { return }
+        retiredNativeController = controller
+        nativeRetirementReason = reason
+        AppDebugLogger.logRuntime("PiP controller retired: generation=\(pipControllerGeneration), reason=\(reason)")
+    }
+
+    private var needsFreshNativeController: Bool {
+        guard #available(iOS 16.0, *), usesIOS15NativeContentRefresh, !isHiddenReferenceSession,
+              let controller = pipController, controller === retiredNativeController else { return false }
+        return !controller.isPictureInPictureActive && !controller.isPictureInPictureSuspended
+            && !isPiPTransitioning && !isStoppingPiP
     }
 
     private func preparePiPInfrastructureIfNeeded() -> Bool {
@@ -1820,6 +1963,20 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         if hasPreparedPiPInfrastructure, referenceRequested != isHiddenReferenceSession,
            pipController?.isPictureInPictureActive != true, !isPiPTransitioning {
             teardownPiPInfrastructure()
+        }
+        if hasPreparedPiPInfrastructure, needsFreshNativeController {
+            // Replace only the retired controller; preserve the source, content and audio observers.
+            let reason = nativeRetirementReason ?? "unknown"
+            visibilityObserver.reset()
+            pipCoexistenceExperiment.restore()
+            detachPiPController()
+            setupPip()
+            guard pipController != nil else {
+                AppDebugLogger.logCritical("PiP controller replacement failed: \(reason)")
+                teardownPiPInfrastructure()
+                return false
+            }
+            AppDebugLogger.logCritical("Fresh native PiP controller: generation=\(pipControllerGeneration), reason=\(reason)")
         }
         guard !hasPreparedPiPInfrastructure else {
             return pipController != nil
@@ -1867,7 +2024,20 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         return true
     }
 
+    private func detachPiPController() {
+        pipController?.delegate = nil
+        pipController?.removeObserver(self, forKeyPath: "isPictureInPictureSuspended")
+        retiredNativeController = nil
+        nativeRetirementReason = nil
+        pipController = nil
+        videoCallContentController = nil
+    }
+
     private func teardownPiPInfrastructure() {
+        pipControlsTraceSessionID = nil
+        playerClock = nil
+        playerClockVisible = false
+        playerClockSource = nil
         cancelBackingVideoJob()
         preparedBackingVideo = nil
         playingVideoLease = nil
@@ -1897,10 +2067,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         NotificationCenter.default.removeObserver(self, name: AVAudioSession.routeChangeNotification, object: nil)
         playerLayer?.removeFromSuperlayer()
         playerLayer = nil
-        pipController?.delegate = nil
-        pipController?.removeObserver(self, forKeyPath: "isPictureInPictureSuspended")
-        pipController = nil
-        videoCallContentController = nil
+        detachPiPController()
         hiddenReferenceRenderView?.stop()
         if let probe = hiddenReferenceRenderView, clockOverlayView === probe.clockOverlay {
             clockOverlayView = nil
@@ -1910,7 +2077,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         customView?.removeFromSuperview()
         customView = nil
         textView = nil
-        clockLabel = nil
         pipSourceView?.removeFromSuperview()
         pipSourceView = nil
         pipSourceWidthConstraint = nil
@@ -1938,13 +2104,14 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
                 clockOverlayView = probe.clockOverlay
                 probe.onClockFrame = { [weak self] link in
                     guard let self, self.isHiddenReferenceSession, self.shouldRenderClockMode else { return }
-                    self.updateClockOverlay(timestamp: link.timestamp, forceNetworkSample: false)
+                    self.checkWidgetRecovery(frameTime: link.timestamp)
+                    self.renderInlineClock(fallback: link)
                 }
                 probe.onClockVisibilityChange = { [weak self] visible in
                     guard let self, self.isHiddenReferenceSession else { return }
-                    self.resetClockMetrics(preservingNetworkText: true)
+                    self.lastClockRenderTick = -1
                     if visible {
-                        self.updateClockOverlay(timestamp: CACurrentMediaTime(), forceNetworkSample: true)
+                        self.renderInlineClock()
                     }
                 }
                 let tapGesture = UITapGestureRecognizer(target: self, action: #selector(handlePiPContentTap(_:)))
@@ -1955,10 +2122,9 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
                 hiddenReferenceRenderView = probe
             }
             hiddenReferenceRenderView?.setText(originalPiPText)
-            hiddenReferenceRenderView?.setTextScrollingEnabled(isScrollingEnabled)
             hiddenReferenceRenderView?.setClockMode(shouldRenderClockMode, isHidden: isPiPVisuallyHidden, height: clampedPiPHeight)
             host.clipsToBounds = !PiPHiddenReferenceOptions.preservesMinimumSurface
-            hiddenReferenceRenderView?.configure(isActive: pipController?.isPictureInPictureActive == true && !shouldPauseContentRefreshForVisibilityTrial)
+            hiddenReferenceRenderView?.configure(isActive: !detectionOnly && pipController?.isPictureInPictureActive == true && !shouldPauseContentRefreshForVisibilityTrial)
         } else {
             hiddenReferenceRenderView?.stop()
             hiddenReferenceRenderView?.removeFromSuperview()
@@ -2050,8 +2216,10 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             contentController.view.layer.isOpaque = false
             contentController.view.clipsToBounds = true
             videoCallContentController = contentController
-            if isHiddenReferenceSession {
+            if isHiddenReferenceSession || clockRecovery == .reopening {
                 contentController.view.frame = CGRect(origin: .zero, size: currentPiPSize)
+            }
+            if isHiddenReferenceSession {
                 applyHiddenReferenceContentAppearance()
                 configureHiddenReferenceRenderProbe(reason: "prepare")
             }
@@ -2073,7 +2241,8 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             } else {
                 if usesIOS15NativeContentRefresh {
                     pipController = PiPHiddenReferenceControls.makeNativeController(
-                        source: contentSource, systemMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
+                        source: contentSource, systemMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+                        onRetainedControls: pipCoexistenceExperiment.trackRetainedControlsAdapter)
                 } else {
                     pipController = AVPictureInPictureController(contentSource: contentSource)
                 }
@@ -2085,6 +2254,8 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             AppDebugLogger.log("PiP content source: legacy playerLayer")
         }
         guard pipController != nil else { return }
+        pipControllerGeneration += 1
+        AppDebugLogger.logRuntime("PiP controller created: generation=\(pipControllerGeneration), route=\(pipEngineRoute.rawValue)")
         pipController.delegate = pipDelegateProxy
         applyPiPControlsStyle()
         pipController.requiresLinearPlayback = true
@@ -2115,6 +2286,58 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             return
         }
         AppDebugLogger.log("PiP controlsStyle applied: \(style), legacyExperiment=\(shouldExperimentWithLegacyPiPControlsStyle2)")
+    }
+
+    private func logPiPControlsTrace(_ event: String) {
+        guard #available(iOS 16.0, *), Thread.isMainThread,
+              let sessionID = pipControlsTraceSessionID, let controller = pipController else { return }
+        let outerStyle = PiPCoexistenceExperiment.controlsStyle(of: controller)
+        // Do not resolve the lazy system proxy just to log its state.
+        let proxyStyle = visibilityObserver.proxy.flatMap { PiPCoexistenceExperiment.controlsStyle(of: $0) }
+        let contentType = visibilityObserver.proxy.flatMap { PiPCoexistenceExperiment.contentType(of: $0) }
+        AppDebugLogger.logRuntime(
+            "PiP controls trace [\(event)]: session=\(sessionID.uuidString), generation=\(pipControllerGeneration), " +
+            "outer=\(outerStyle.map(String.init) ?? "unknown"), cachedProxy=\(proxyStyle.map(String.init) ?? "unknown"), " +
+            "cachedContentType=\(contentType.map(String.init) ?? "unknown"), " +
+            "active=\(controller.isPictureInPictureActive), suspended=\(controller.isPictureInPictureSuspended), " +
+            "stashOrLock=\(observedStashedOrUnderLock.map(String.init) ?? "unknown"), " +
+            "protectedDataUnavailable=\(visibilityProtectedDataUnavailable), route=\(pipEngineRoute.diagnosticsName), " +
+            "height=\(formattedHeight(clampedPiPHeight)); " +
+            "local readback only; on-screen visibility unknown"
+        )
+    }
+
+    private func samplePiPControls(_ reason: String, index: Int = 1) {
+        #if DEBUG
+        guard #available(iOS 16.0, *), index <= 40, let session = pipControlsTraceSessionID,
+              let controller = pipController, usesIOS15NativeContentRefresh, !isStoppingPiP,
+              !isStoppingMaintainedControls, controller.isPictureInPictureActive else { return }
+        pipControlsSampleWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self, weak controller] in
+            guard let self, let controller, self.pipControlsTraceSessionID == session,
+                  controller === self.pipController, controller.isPictureInPictureActive,
+                  !self.isStoppingPiP, !self.isStoppingMaintainedControls else { return }
+            self.pipControlsSampleWorkItem = nil
+            self.logPiPControlsTrace("\(reason) sample \(index)")
+            self.samplePiPControls(reason, index: index + 1)
+        }
+        pipControlsSampleWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+        #endif
+    }
+
+    private func repairControlsAfterTransition(_ reason: String) {
+        guard #available(iOS 16, *), usesIOS15NativeContentRefresh,
+              let controller = pipController, controller.isPictureInPictureActive else { return }
+        controlsRepair?.cancel()
+        let repair = DispatchWorkItem { [weak self, weak controller] in
+            guard let self, let controller, self.pipController === controller,
+                  !controller.isPictureInPictureSuspended, !self.isStoppingPiP,
+                  self.observedStashedOrUnderLock != true else { return }
+            self.maintainPiPControlsHidden(reason: reason, controller: controller, resubmitAfterTransition: true)
+        }
+        controlsRepair = repair
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: repair)
     }
 
     private func maintainPiPControlsHidden(reason: String, controller: AVPictureInPictureController? = nil, resubmitAfterTransition: Bool = false) {
@@ -2176,22 +2399,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             make.edges.equalToSuperview()
         }
 
-        clockLabel = UILabel()
-        clockLabel.textAlignment = .center
-        clockLabel.textColor = .black
-        clockLabel.backgroundColor = .white
-        clockLabel.isOpaque = false
-        clockLabel.layer.backgroundColor = UIColor.white.cgColor
-        clockLabel.layer.isOpaque = false
-        clockLabel.adjustsFontSizeToFitWidth = true
-        clockLabel.minimumScaleFactor = 0.45
-        clockLabel.baselineAdjustment = .alignCenters
-        clockLabel.isHidden = true
-        customView.addSubview(clockLabel)
-        clockLabel.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
-        }
-
         clockOverlayView = ClockOverlayView()
         clockOverlayView.isHidden = true
         clockOverlayView.alpha = 0
@@ -2222,6 +2429,10 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     }
 
     private func togglePiP() {
+        if clockRecovery != .idle {
+            stopPiPFromShortcut()
+            return
+        }
         DiagnosticsRuntimeState.recordUserAction((pipController?.isPictureInPictureActive ?? false) ? "点击关闭悬浮窗" : "点击开启悬浮窗")
         updateDiagnosticsPiPState()
         AppDebugLogger.log("Toggle PiP tapped, active=\(pipController?.isPictureInPictureActive ?? false), prepared=\(hasPreparedPiPInfrastructure), wants=\(wantsPiPActive)")
@@ -2365,6 +2576,8 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
 
     @discardableResult
     func performPendingShortcutActionIfNeeded(reason: String) -> Bool {
+        if PiPShortcutActionCenter.pendingAction == .toggleHiddenWindow,
+           UIApplication.shared.applicationState != .active { return false }
         guard let action = PiPShortcutActionCenter.consumePendingAction() else { return false }
         DiagnosticsRuntimeState.recordUserAction("快捷方式：\(shortcutActionTitle(action))")
         AppDebugLogger.logCritical("Shortcut action requested: \(action.rawValue), reason=\(reason), system=\(ProcessInfo.processInfo.operatingSystemVersionString), route=\(pipEngineRoute.rawValue), policy=\(currentKeepAlivePolicy.rawValue), contentOnly=\(isHiddenReferenceRequested), active=\(pipController?.isPictureInPictureActive ?? false), transitioning=\(isPiPTransitioning), height=\(formattedHeight(clampedPiPHeight))")
@@ -2375,7 +2588,10 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         case .hideFloatingWindow:
             hidePiPFromShortcut()
         case .startAndHideFloatingWindow:
-            startPiPFromShortcut(shouldHideAfterStart: true)
+            startQuickHiddenPiP()
+        case .toggleHiddenWindow:
+            // Decide on the current AVKit session, never on a cached Control Center value.
+            return toggleFromControlLink()
         }
         return true
     }
@@ -2396,6 +2612,10 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         guard let pipController, pipController.isPictureInPictureActive else {
             shouldHidePiPAfterShortcutStart = false
             cancelDelayedPiPHideCountdown(reason: "\(source)\(actionTitle)但悬浮窗未开启")
+            if !shouldUsePlayerLayerPiPCompatibility {
+                startPiPAndHideFromHome()
+                return
+            }
             showMessage(L10n.text(
                 "请先开启悬浮窗并拖到侧边吸附",
                 "Enable PiP and dock it to the edge first."
@@ -2417,9 +2637,12 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             return
         }
         // BETA5_ANCHOR_SHORTCUT_START_AND_HIDE:
-        // 快捷指令“打开悬浮窗”只负责打开；“打开并隐藏悬浮窗”在 PiP 真正启动后缩到当前方案最小高度。
+        // Only the PlayerLayer compatibility route needs a visible start.
+        let directMinimum = shouldHideAfterStart && !shouldUsePlayerLayerPiPCompatibility
         if pipController?.isPictureInPictureActive != true, !isPiPTransitioning {
-            if !shouldHideAfterStart || shouldUsePlayerLayerPiPCompatibility {
+            if directMinimum {
+                commitPiPHeight(currentMinimumPiPHeight)
+            } else {
                 promotePlayerLayerMinimumHeightForNormalStartIfNeeded(reason: "快捷指令普通开启")
             }
             resetPiPControlsStyleExperimentForNewStartIfNeeded(reason: shouldHideAfterStart ? "快捷指令启用并隐藏" : "快捷指令普通开启")
@@ -2474,14 +2697,14 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
 
         shouldHidePiPAfterShortcutStart = shouldHideAfterStart
         AppDebugLogger.log("Shortcut start: inactive PiP -> start, hideAfterStart=\(shouldHideAfterStart)")
-        prepareShortcutPiPStartRetryIfNeeded()
+        prepareShortcutPiPStartRetryIfNeeded(preservingMinimumHeight: directMinimum)
         AppDebugLogger.log("Start PiP requested by shortcut")
         wantsPiPActive = true
         updatePiPAutomaticStartPolicy()
         didRetryLegacyPiPStart = false
         isPiPActiveForUI = true
         configureRunningText()
-        startPiPSmoothly()
+        startPiPSmoothly(preservingMinimumHeight: directMinimum)
     }
 
     private func prepareShortcutPiPStartRetryIfNeeded(preservingMinimumHeight: Bool = false) {
@@ -2521,7 +2744,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             self.updatePiPAutomaticStartPolicy()
             self.isPiPActiveForUI = true
             self.configureRunningText()
-            self.startPiPSmoothly(preservingMinimumHeight: self.isHiddenReferenceSession && self.shortcutRetryPreservesMinimumHeight)
+            self.startPiPSmoothly(preservingMinimumHeight: self.shortcutRetryPreservesMinimumHeight)
         }
         pendingShortcutPiPStartRetry = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
@@ -2542,6 +2765,10 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         }
         guard let pipController, pipController.isPictureInPictureActive else {
             shouldHidePiPAfterShortcutStart = false
+            if !shouldUsePlayerLayerPiPCompatibility {
+                startPiPFromShortcut(shouldHideAfterStart: true)
+                return
+            }
             cancelDelayedPiPHideCountdown(reason: "手动隐藏但悬浮窗未开启")
             showMessage(L10n.text("请先开启悬浮窗并吸附到侧边", "Enable PiP and dock it to the edge first."))
             return
@@ -2559,6 +2786,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         guard pipController?.isPictureInPictureActive == true, wantsPiPActive,
               !shouldStopPiPAfterCurrentTransition else { return }
         shouldHidePiPAfterShortcutStart = false
+        guard shouldUsePlayerLayerPiPCompatibility || clampedPiPHeight != currentMinimumPiPHeight else { return }
         AppDebugLogger.logCritical("Pending minimum-height action applied after didStart: before=\(formattedHeight(clampedPiPHeight)), target=\(formattedHeight(currentMinimumPiPHeight)), contentOnly=\(isHiddenReferenceSession)")
         if shouldUsePlayerLayerPiPCompatibility {
             applyPlayerLayerMinimumHeightImmediately(reason: "新方案启动完成")
@@ -2587,6 +2815,11 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     }
 
     private func stopPiPFromShortcut() {
+        if clockRecovery == .waitingForActive {
+            resetPiPStartStateAfterFailure()
+            return
+        }
+        cancelClockCorrection()
         recoverStalePiPTransitionIfNeeded(reason: "快捷方式关闭悬浮窗")
 
         let hadKnownPiPSession = pipController != nil && (
@@ -2669,6 +2902,8 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             return L10n.text("隐藏悬浮窗", "Hide Floating Window")
         case .startAndHideFloatingWindow:
             return L10n.text("打开并隐藏悬浮窗", "Open and Hide")
+        case .toggleHiddenWindow:
+            return L10n.text("切换悬浮窗", "Toggle Overlay")
         }
     }
 
@@ -2863,13 +3098,16 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
 
     private func recordPiPRuntimeHealthCheckpoint() {
         // An old in-memory session flag is not evidence that PiP is still active.
-        guard pipRuntimeStartedAt != nil,
+        guard let pipRuntimeStartedAt,
               pipController?.isPictureInPictureActive == true,
               !isStoppingPiP else { return }
         let now = Date()
         let defaults = UserDefaults.standard
+        checkWidgetRecovery()
         let previous = defaults.double(forKey: userDefaultsPiPRuntimeLastConfirmedAtKey)
-        guard previous <= 0 || now.timeIntervalSince1970 - previous >= 30 else { return }
+        // Save the first confirmed tick of a short run, then keep the regular 30 s cadence.
+        let firstTick = previous == pipRuntimeStartedAt.timeIntervalSince1970 && now.timeIntervalSince(pipRuntimeStartedAt) >= 1
+        guard firstTick || previous <= 0 || now.timeIntervalSince1970 - previous >= 30 else { return }
         defaults.set(now.timeIntervalSince1970, forKey: userDefaultsPiPRuntimeLastConfirmedAtKey)
         defaults.set(
             now.addingTimeInterval(pipRuntimeHeartbeatTimeout).timeIntervalSince1970,
@@ -3161,14 +3399,23 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             && pipController?.isPictureInPictureActive == true
     }
 
+    private var usesLegacyTrialContent: Bool {
+        #if PIP_REFRESH_COMPARISON
+        return usesIOS15NativeContentRefresh && PiPRefreshRequestTrial.contentMode == .legacy
+        #else
+        return false
+        #endif
+    }
+
     @objc private func handleRefreshRequestTrialChanged() {
-        guard usesIOS15NativeContentRefresh else {
-            AppDebugLogger.logRuntime("Refresh trial stored, not applied to this route/policy: \(PiPRefreshRequestTrial.summary)")
+        guard isRefreshRequestTrialEligible, !detectionOnly else {
+            AppDebugLogger.logRuntime("Refresh trial saved; no active content request: \(PiPRefreshRequestTrial.summary)")
             return
         }
         updateNativeContentRefresh()
-        AppDebugLogger.logRuntime("Refresh trial content APPLIED: active=\(isRefreshRequestTrialEligible), preferredFPS=\(nativeContentDisplayLink?.preferredFramesPerSecond ?? 0), range=\(String(describing: nativeContentDisplayLink?.preferredFrameRateRange)); \(PiPRefreshRequestTrial.summary); PiP controller not restarted")
+        AppDebugLogger.logRuntime("Refresh trial content APPLIED: active=\(isRefreshRequestTrialEligible), preferredFPS=\(nativeContentDisplayLink?.preferredFramesPerSecond ?? 0), range=\(String(describing: nativeContentDisplayLink?.preferredFrameRateRange)), legacyClock=\(clockRenderTimer != nil); \(PiPRefreshRequestTrial.summary); PiP controller not restarted")
     }
+
 
     private var shouldUsePiPOnlyKeepAlive: Bool {
         !currentKeepAlivePolicy.usesAudioContinuously && !isLockScreenAudioBoostActive
@@ -3182,9 +3429,16 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     }
 
     private func updatePiPAutomaticStartPolicy() {
-        if #available(iOS 14.2, *) {
-            pipController?.canStartPictureInPictureAutomaticallyFromInline = wantsPiPActive
+        guard #available(iOS 14.2, *), let pipController else { return }
+        if needsFreshNativeController {
+            pipController.canStartPictureInPictureAutomaticallyFromInline = false
+            return
         }
+        if wantsPiPActive, !isStoppingPiP, !pipController.isPictureInPictureActive, usesIOS15NativeContentRefresh {
+            pipCoexistenceExperiment.prepareControlsBeforeNativeStart(
+                controller: pipController, systemMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
+        }
+        pipController.canStartPictureInPictureAutomaticallyFromInline = wantsPiPActive
     }
 
     private func beginPiPTransition(expectedActive: Bool, reason: String) {
@@ -3198,6 +3452,9 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         pipTransitionReason = reason
         pipTransitionExpectedActive = expectedActive
         schedulePiPTransitionWatchdog(reason: reason)
+        #if PIP_REFRESH_COMPARISON
+        NotificationCenter.default.post(name: PiPRefreshComparisonRuntime.didChangeNotification, object: nil)
+        #endif
     }
 
     private func finishPiPTransition() {
@@ -3207,6 +3464,9 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         pipTransitionReason = "未知"
         pipTransitionExpectedActive = nil
         isPiPTransitioning = false
+        #if PIP_REFRESH_COMPARISON
+        NotificationCenter.default.post(name: PiPRefreshComparisonRuntime.didChangeNotification, object: nil)
+        #endif
     }
 
     private func schedulePiPTransitionWatchdog(reason: String) {
@@ -3228,6 +3488,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
 
     private func recoverStalePiPTransition(reason: String) {
         guard isPiPTransitioning else { return }
+        cancelClockCorrection()
         logIOS15PiPStartupCheckpoint("watchdog: \(reason)", controller: pipController)
         pipCoexistenceExperiment.checkpoint("transition watchdog")
 
@@ -3263,9 +3524,9 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             showPiPContentForOpening()
             if pipRuntimeStartedAt == nil {
                 beginPiPRuntimeSession()
-            }
-            if isScrollingEnabled, !shouldRenderClockMode {
-                startDisplayLinks()
+            } else if widgetRecovery.closed {
+                widgetRecovery = WidgetRecovery()
+                publishCurrentWidget(recoveryReason: "stop-cancelled")
             }
             keepPlaybackAlive()
             cancelShortcutPiPStartRetry()
@@ -3336,7 +3597,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             return
         }
         isAutoHiddenOverheadPaused = true
-        stopDisplayLinks()
+        clockOverlayView?.resetReadings()
         stopClockTimer()
         applyStableVideoCallHiddenSurface()
         AppDebugLogger.log("PiP 0.1pt hidden mode paused extra overhead: \(reason)")
@@ -3346,9 +3607,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         textView?.isHidden = true
         textView?.alpha = 0
         textView?.layer.opacity = 0
-        clockLabel?.isHidden = true
-        clockLabel?.alpha = 0
-        clockLabel?.layer.opacity = 0
         clockOverlayView?.isHidden = true
         clockOverlayView?.alpha = 0
         clockOverlayView?.layer.opacity = 0
@@ -3360,14 +3618,16 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         configureRunningText()
         if shouldRenderClockMode {
             startClockTimerIfNeeded()
-        } else if isScrollingEnabled, !isContentExtremeModeEnabled {
-            startDisplayLinks()
         }
         AppDebugLogger.log("PiP hidden mode resumed content overhead: \(reason)")
     }
 
     private func handleOwnPiPInvalidated(reason: String) {
+        retireNativeController(reason: "invalidated: \(reason)")
+        logPiPControlsTrace("invalidated")
+        pipControlsTraceSessionID = nil
         endHiddenReferenceDriverSuppression()
+        pipCoexistenceExperiment.clearMaintainedControls()
         shouldHidePiPAfterShortcutStart = false
         cancelShortcutPiPStartRetry()
         let hadOwnSession = isOwnPiPConfirmedActive || pipRuntimeStartedAt != nil
@@ -3389,7 +3649,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         playerLayerPiPStartAudioMode = .defaultStartupMode
         updatePiPAutomaticStartPolicy()
         detachLegacyCustomViewIfNeeded()
-        stopDisplayLinks()
         stopClockTimer()
         stopPlayerLayerActivityDisplayLink(reason: reason)
         resetLockScreenAudioBoost(reason: reason)
@@ -3399,9 +3658,9 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         pauseBackingPlayerIfIdle()
         endBackgroundTask()
         if pipRuntimeStartedAt != nil || pipRuntimeDuration > 0 {
-            if reason.hasPrefix("进入前台") {
+            if reason.hasPrefix("进入前台"), let start = pipRuntimeStartedAt {
                 let detectedAt = Date()
-                let lastConfirmedDate = runtimeLastConfirmedDate(defaults: .standard, fallback: detectedAt)
+                let lastConfirmedDate = runtimeLastConfirmedDate(start: start, detectedAt: detectedAt)
                 finishPiPRuntimeSession(stoppedAt: lastConfirmedDate, detectedAt: detectedAt)
                 AppDebugLogger.log(
                     "PiP invalidation discovered in foreground, lastConfirmed=\(formattedStopTime(lastConfirmedDate)), detectedAt=\(formattedStopTime(detectedAt))"
@@ -3413,6 +3672,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         if hadOwnSession {
             KeepAliveLogger.markPiPStopped(reason: reason)
         }
+        restoreQuickHideHeight()
         if shouldNotifyStopped {
             KeepAliveNotificationTester.schedulePiPStoppedNotification(mode: stoppedMode, reason: reason)
         }
@@ -3556,7 +3816,21 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     private func makePlayerItem() -> AVPlayerItem? {
         guard let ready = preparedBackingVideo, ready.spec == backingVideoSpec else { return nil }
         playingVideoLease = ready.lease
-        return AVPlayerItem(url: ready.lease.url)
+        let item = AVPlayerItem(url: ready.lease.url)
+        playerClock = nil
+        playerClockVisible = false
+        guard hasPlayerClock else { return item }
+        let clock = PlayerClockFeed()
+        if let composition = ReferenceStyleTimeVideoComposition.make(
+            asset: item.asset, renderSize: ready.spec.size, clock: clock
+        ) {
+            playerClock = clock
+            updatePlayerClock()
+            item.videoComposition = composition
+        } else {
+            AppDebugLogger.logCritical("PlayerLayer readout unavailable; using the original backing video")
+        }
+        return item
     }
 
     private func makeReferenceIPAPresetPlayerItem() -> AVPlayerItem? {
@@ -3595,7 +3869,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             return nil
         }
         let item = AVPlayerItem(asset: timelineAsset)
-        if let videoComposition = makeReferenceStyleTimeVideoComposition(
+        if let videoComposition = ReferenceStyleTimeVideoComposition.make(
             asset: timelineAsset,
             renderSize: referenceRenderSize(for: timelineAsset),
             duration: referenceIPATimelineDuration
@@ -3682,25 +3956,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     }
 
 
-    private func makeReferenceStyleTimeVideoComposition(
-        asset: AVAsset,
-        renderSize: CGSize,
-        duration: CMTime? = nil
-    ) -> AVVideoComposition? {
-        guard let track = asset.tracks(withMediaType: .video).first else { return nil }
-        let instruction = ReferenceStyleTimeVideoCompositionInstruction(
-            timeRange: CMTimeRange(start: .zero, duration: duration ?? asset.duration),
-            sourceTrackID: track.trackID
-        )
-        let composition = AVMutableVideoComposition()
-        composition.customVideoCompositorClass = ReferenceStyleTimeVideoComposition.self
-        composition.instructions = [instruction]
-        composition.renderSize = renderSize
-        let targetFPS = max(60, UIScreen.main.maximumFramesPerSecond)
-        composition.frameDuration = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
-        return composition
-    }
-
     private func evenVideoDimension(_ value: CGFloat) -> CGFloat {
         max(2, ceil(value / 2) * 2)
     }
@@ -3722,42 +3977,144 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         backgroundTask = .invalid
     }
 
-    private func startDisplayLinks() {
-        guard !shouldPauseContentRefreshForVisibilityTrial else {
-            stopDisplayLinks()
-            return
+    @objc private func refreshDetectionMode() {
+        let off = !DemoFrameRatePreference.isHighRefreshEnabled
+        guard detectionOnly != off else { return }
+        detectionOnly = off
+        clockOverlayView?.resetReadings()
+        stopClockTimer()
+        stopNativeContentRefresh()
+        if off {
+            stopPlayerLayerActivityDisplayLink(reason: "检测模式")
+            updateDetectionObserver()
+        } else {
+            updateVisibilityDrivenContentRefresh(reason: "detection disabled")
+            if shouldRenderClockMode { startClockTimerIfNeeded() }
+            startPlayerLayerActivityDisplayLinkIfNeeded(reason: "恢复刷新请求")
         }
-        if usesIOS15NativeContentRefresh {
-            updateNativeContentRefresh()
-            return
-        }
-        guard !shouldUsePlayerLayerPiPCompatibility || shouldAttachCustomViewInPlayerLayerPiP else { return }
-        guard !isContentExtremeModeEnabled else {
-            stopDisplayLinks()
-            return
-        }
-        guard UIApplication.shared.applicationState == .active else { return }
-        guard isScrollingEnabled, !shouldRenderClockMode, shouldRunPiPContentUpdates else { return }
-        guard scrollDisplayLink == nil else { return }
-
-        let scrollDisplayLink = CADisplayLink(target: self, selector: #selector(updateScrollingText(_:)))
-        scrollDisplayLink.add(to: .main, forMode: .default)
-        lastScrollTimestamp = nil
-        self.scrollDisplayLink = scrollDisplayLink
-        AppDebugLogger.log("PiP scrolling displayLink started")
+        AppDebugLogger.logRuntime("Detection mode=\(off), session=\(pipRuntimeStartedAt != nil), contentDriver=\(nativeContentDisplayLink != nil)")
     }
 
-    private func stopDisplayLinks() {
-        let hadDisplayLink = scrollDisplayLink != nil
-        scrollDisplayLink?.invalidate()
-        scrollDisplayLink = nil
-        lastScrollTimestamp = nil
-        if hadDisplayLink {
-            AppDebugLogger.log("PiP scrolling displayLink stopped")
+    private var canObserveDetection: Bool {
+        #if SELF_ISLAND
+        if hiddenIslandTier != nil { return detectionOnly && !visibilityProtectedDataUnavailable && !isStoppingPiP }
+        #endif
+        return detectionOnly && canObserveClock
+    }
+
+    private var canObserveClock: Bool {
+        wantsPiPActive && !isStoppingPiP && (shouldRenderClockMode || playerClockVisible)
+            && clockOverlayView != nil && !visibilityProtectedDataUnavailable
+            && observedStashedOrUnderLock != true && !isPiPSuspendedAtSide
+            && pipController?.isPictureInPictureActive == true
+    }
+
+    private func updateDetectionObserver() {
+        hiddenReferenceRenderView?.stop()
+        guard canObserveDetection, UIApplication.shared.applicationState == .background else {
+            stopDetectionObserver()
+            return
         }
+        guard detectionObserver == nil else { return }
+        // Match the store sampler's adaptive range without the separate high-rate driver.
+        let observer = CADisplayLink(target: nativeContentTarget, selector: #selector(NativeContentTarget.sample(_:)))
+        let maximum = Float(UIScreen.main.maximumFramesPerSecond)
+        if #available(iOS 15.0, *), maximum > 60 {
+            observer.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: maximum, preferred: 0)
+        }
+        observer.add(to: .main, forMode: .common)
+        detectionObserver = observer
+        AppDebugLogger.logRuntime("Detection: background adaptive observer, max=\(maximum), no preferred tier, no forced redraw")
+    }
+
+    private func stopDetectionObserver() {
+        detectionObserver?.invalidate()
+        detectionObserver = nil
+        lastDetectionTick = 0
+    }
+
+    func observeRefreshDriver(_ link: CADisplayLink) {
+        if playerClock != nil {
+            if playerClockVisible, UIApplication.shared.applicationState == .active, detectionObserver == nil {
+                sampleDetection(link)
+            }
+            return
+        }
+        #if SELF_ISLAND
+        if hiddenIslandTier != nil, detectionObserver == nil {
+            sampleDetection(link)
+            return
+        }
+        #endif
+        guard detectionOnly, detectionObserver == nil, pipRuntimeStartedAt != nil else { return }
+        sampleDetection(link)
+    }
+
+    private func sampleDetection(_ link: CADisplayLink) {
+        #if SELF_ISLAND
+        // Share the normal driver or the existing adaptive observer without
+        // drawing the hidden PiP content.
+        if hiddenIslandTier != nil {
+            guard !visibilityProtectedDataUnavailable, !isStoppingPiP, link.timestamp > lastIslandFrame else { return }
+            if link.timestamp - lastIslandFrame > 0.8 { hiddenIslandTier?.reset() }
+            lastIslandFrame = link.timestamp
+            hiddenIslandTier?.observe(timestamp: link.timestamp, target: link.targetTimestamp,
+                                      backgroundDetection: detectionOnly && link === detectionObserver)
+            if detectionOnly { checkWidgetRecovery(frameTime: link.timestamp) }
+            return
+        }
+        #endif
+        guard canObserveClock, let clockOverlayView else {
+            if link === detectionObserver { stopDetectionObserver() }
+            return
+        }
+        if detectionOnly { checkWidgetRecovery(frameTime: link.timestamp) }
+        let background = link === detectionObserver || UIApplication.shared.applicationState == .background
+        let tierChanged = clockOverlayView.observe(link, background: background)
+        if let playerClock {
+            guard tierChanged || link.timestamp - lastDetectionTick >= 0.25 else { return }
+            lastDetectionTick = link.timestamp
+            let hz = clockOverlayView.currentHz
+            let source = link === playerLayerActivityDisplayLink ? "adaptive-player" :
+                (link === detectionObserver ? "adaptive-detection" : "foreground")
+            if let hz, source != playerClockSource {
+                playerClockSource = source
+                AppDebugLogger.logRuntime("PlayerLayer readout: source=\(source), sampled=\(hz) Hz")
+            }
+            playerClock.publish(hz: hz, traffic: clockOverlayView.updateTraffic(), timestamp: link.timestamp)
+            return
+        }
+        let interval = isContentExtremeModeEnabled ? 1.0 : 0.1
+        // A confirmed tier change must not wait for the next clock or traffic tick.
+        guard tierChanged || link.timestamp - lastDetectionTick >= interval - 0.001 else { return }
+        lastDetectionTick = link.timestamp
+        if shouldPreviewPiPHeightLive { clockOverlayView.render(at: Date()) }
+        clockOverlayView.logDetectionWindow(at: link.timestamp)
     }
 
     private func updateNativeContentRefresh() {
+        if detectionOnly {
+            updateDetectionObserver()
+            return
+        }
+        #if PIP_REFRESH_COMPARISON
+        defer {
+            if presentedViewController is PiPRefreshComparisonViewController {
+                NotificationCenter.default.post(name: PiPRefreshComparisonRuntime.didChangeNotification, object: nil)
+            }
+        }
+        #endif
+        if usesLegacyTrialContent {
+            stopNativeContentRefresh()
+            let shouldRenderLegacy = shouldRunPiPContentUpdates && wantsPiPActive && !isStoppingPiP
+                && !shouldPauseContentRefreshForVisibilityTrial
+            if shouldRenderClockMode, shouldRenderLegacy {
+                if clockRenderTimer == nil { startClockTimerIfNeeded() }
+            } else {
+                if clockRenderTimer != nil { stopClockTimer() }
+            }
+            return
+        }
         guard usesIOS15NativeContentRefresh,
               !shouldPauseContentRefreshForVisibilityTrial,
               wantsPiPActive, !isStoppingPiP,
@@ -3767,7 +4124,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             return
         }
         // The original host stays in place; text/clock visibility never owns this link.
-        stopDisplayLinks()
         stopClockTimer()
         if let link = nativeContentDisplayLink {
             PiPRefreshRequestTrial.configureContent(link, maximumFPS: UIScreen.main.maximumFramesPerSecond)
@@ -3783,6 +4139,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     }
 
     private func stopNativeContentRefresh() {
+        stopDetectionObserver()
         let hadLink = nativeContentDisplayLink != nil
         nativeContentDisplayLink?.invalidate()
         nativeContentDisplayLink = nil
@@ -3792,32 +4149,61 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     }
 
     private func updateNativeContent(_ link: CADisplayLink) {
+        guard link === nativeContentDisplayLink, !detectionOnly else { return }
         guard usesIOS15NativeContentRefresh, !shouldPauseContentRefreshForVisibilityTrial, wantsPiPActive, !isStoppingPiP,
               pipController?.isPictureInPictureActive == true, let customView else {
             stopNativeContentRefresh()
             return
         }
+        checkWidgetRecovery(frameTime: link.timestamp)
         customView.setNeedsDisplay()
         customView.layer.setNeedsDisplay()
         if !isPiPVisuallyHidden, !isPiPSuspendedAtSide {
             if shouldRenderClockMode {
-                updateClockOverlay(timestamp: link.timestamp, forceNetworkSample: false)
+                renderInlineClock()
                 clockOverlayView?.setNeedsDisplay()
-            } else if isScrollingEnabled, !isContentExtremeModeEnabled {
-                updateScrollingText(link)
             } else {
                 textView?.setNeedsDisplay()
             }
         }
         nativeContentTickCount += 1
         if nativeContentLastLogTimestamp == nil || link.timestamp - (nativeContentLastLogTimestamp ?? 0) >= 10 {
-            AppDebugLogger.log("iOS15 native content refresh: ticks=\(nativeContentTickCount), preferredFPS=\(link.preferredFramesPerSecond), host=\(customView.bounds.size), attached=\(customView.window != nil), hidden=\(isPiPVisuallyHidden), suspended=\(isPiPSuspendedAtSide), scrolling=\(isScrollingEnabled); callbacks do not prove rendered frames or global120")
+            AppDebugLogger.log("iOS15 native content refresh: ticks=\(nativeContentTickCount), preferredFPS=\(link.preferredFramesPerSecond), host=\(customView.bounds.size), attached=\(customView.window != nil), hidden=\(isPiPVisuallyHidden), suspended=\(isPiPSuspendedAtSide); callbacks do not prove rendered frames or global120")
             nativeContentLastLogTimestamp = link.timestamp
             nativeContentTickCount = 0
         }
     }
 
+    private func updatePlayerClock() {
+        guard let playerClock else { return }
+        let style = ClockStyle.saved.displayed(saver: false)
+        let visible = hasPlayerClock && wantsPiPActive && !isStoppingPiP && clampedPiPHeight >= 12
+            && !visibilityProtectedDataUnavailable && !isPiPSuspendedAtSide
+        if visible != playerClockVisible {
+            clockOverlayView?.resetReadings()
+            playerClockSource = nil
+            lastDetectionTick = 0
+            AppDebugLogger.logRuntime("PlayerLayer readout: visible=\(visible), height=\(clampedPiPHeight)")
+        }
+        playerClockVisible = visible
+        clockOverlayView?.configure(height: clampedPiPHeight, hidden: !visible, style: style, saver: false)
+        playerClock.configure(style: style, height: clampedPiPHeight, visible: visible)
+        if let link = playerLayerActivityDisplayLink { configurePlayerClockDriver(link) }
+    }
+
+    private func configurePlayerClockDriver(_ link: CADisplayLink) {
+        // The movie's 30 fps cadence is not a screen measurement. Reuse its existing
+        // maintenance link adaptively only when the foreground driver is unavailable.
+        if playerClockVisible, UIApplication.shared.applicationState == .background {
+            let maximum = Float(UIScreen.main.maximumFramesPerSecond)
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: min(30, maximum), maximum: maximum, preferred: 0)
+        } else {
+            link.preferredFramesPerSecond = 30
+        }
+    }
+
     private func startPlayerLayerActivityDisplayLinkIfNeeded(reason: String) {
+        guard !detectionOnly else { return }
         guard shouldUsePlayerLayerPiPCompatibility else { return }
         guard FrameRatePreference.isHighRefreshEnabled else {
             stopPlayerLayerActivityDisplayLink(reason: "强制120关闭")
@@ -3827,7 +4213,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         guard playerLayerActivityDisplayLink == nil else { return }
 
         let displayLink = CADisplayLink(target: self, selector: #selector(stepPlayerLayerActivityDriver(_:)))
-        displayLink.preferredFramesPerSecond = 30
+        configurePlayerClockDriver(displayLink)
         displayLink.add(to: .main, forMode: .default)
         playerLayerActivityDisplayLink = displayLink
         lastPlayerLayerActivityNudgeAt = 0
@@ -3854,6 +4240,9 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             return
         }
 
+        if playerClockVisible, UIApplication.shared.applicationState == .background {
+            sampleDetection(displayLink)
+        }
         guard displayLink.timestamp - lastPlayerLayerActivityNudgeAt >= 1.0 else { return }
         lastPlayerLayerActivityNudgeAt = displayLink.timestamp
         guard let player = playerLayer?.player else { return }
@@ -3864,11 +4253,12 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     }
 
     private func startClockTimerIfNeeded() {
+        if detectionOnly { updateDetectionObserver(); return }
         guard !shouldPauseContentRefreshForVisibilityTrial else {
             stopClockTimer()
             return
         }
-        if usesIOS15NativeContentRefresh {
+        if usesIOS15NativeContentRefresh, !usesLegacyTrialContent {
             updateNativeContentRefresh()
             return
         }
@@ -3879,108 +4269,22 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             return
         }
         stopClockTimer()
-        resetClockMetrics(preservingNetworkText: true)
-        updateClockOverlay(timestamp: CACurrentMediaTime(), forceNetworkSample: !isContentExtremeModeEnabled)
-        if isContentExtremeModeEnabled {
-            let timer = Timer(timeInterval: 1.0, target: self, selector: #selector(updateClockLabel), userInfo: nil, repeats: true)
-            RunLoop.main.add(timer, forMode: .default)
-            clockRenderTimer = timer
-            AppDebugLogger.log("PiP clock low-cost timer started, suspended=\(isPiPSuspendedAtSide), appState=\(UIApplication.shared.applicationState.rawValue)")
-            return
-        }
-        let displayLink = CADisplayLink(target: self, selector: #selector(updateClockDisplay(_:)))
-        configureForClockRefreshRate(displayLink)
-        // Keep the clock/FPS overlay alive while the app is scrolling; .default pauses in tracking mode.
-        displayLink.add(to: .main, forMode: .common)
-        clockDisplayLink = displayLink
-        AppDebugLogger.log("PiP clock displayLink started, suspended=\(isPiPSuspendedAtSide), appState=\(UIApplication.shared.applicationState.rawValue)")
+        renderInlineClock()
+        let interval = isContentExtremeModeEnabled ? 1.0 : 0.1
+        let timer = Timer(timeInterval: interval, target: self, selector: #selector(updateClockLabel), userInfo: nil, repeats: true)
+        timer.tolerance = interval * 0.05
+        RunLoop.main.add(timer, forMode: .common)
+        clockRenderTimer = timer
     }
 
     private func stopClockTimer() {
-        let hadClockTimer = clockDisplayLink != nil || fpsProbeDisplayLink != nil || clockRenderTimer != nil
-        clockDisplayLink?.invalidate()
-        clockDisplayLink = nil
-        fpsProbeDisplayLink?.invalidate()
-        fpsProbeDisplayLink = nil
+        stopDetectionObserver()
         clockRenderTimer?.invalidate()
         clockRenderTimer = nil
-        lastClockTimestamp = nil
-        lastClockNetworkTimestamp = nil
-        clockFrameCount = 0
-        pendingMeasuredPiPFPS = nil
-        pendingMeasuredPiPFPSCount = 0
-        pendingMeasuredPiPFPSStartedAt = nil
-        lastClockOverlayTimeText = ""
-        lastClockOverlayFPSText = ""
-        lastClockOverlayNetworkText = ""
         lastClockRenderTick = -1
-        lastBackgroundClockDiagnosticsTimestamp = nil
-        if hadClockTimer {
-            AppDebugLogger.log("PiP clock timers stopped")
-        }
-    }
-
-	    private func resetClockMetrics(preservingNetworkText: Bool = false) {
-        let preservedNetworkText = currentNetworkSpeedText
-	        lastClockTimestamp = nil
-	        lastClockNetworkTimestamp = nil
-	        clockFrameCount = 0
-        pendingMeasuredPiPFPS = nil
-        pendingMeasuredPiPFPSCount = 0
-	        pendingMeasuredPiPFPSStartedAt = nil
-	        measuredPiPFPS = 0
-	        lastNetworkSample = nil
-	        currentNetworkSpeedText = preservingNetworkText ? preservedNetworkText : "↑0B ↓0B"
-        lastClockOverlayTimeText = ""
-        lastClockOverlayFPSText = ""
-        lastClockOverlayNetworkText = ""
-        lastClockRenderTick = -1
-        lastBackgroundClockDiagnosticsTimestamp = nil
-    }
-
-    @objc private func updateScrollingText(_ displayLink: CADisplayLink) {
-        guard !isContentExtremeModeEnabled, let textView, isScrollingEnabled, !shouldRenderClockMode, shouldRunPiPContentUpdates else {
-            stopDisplayLinks()
-            return
-        }
-        lastScrollTimestamp = displayLink.timestamp
-
-        let offsetY = textView.contentOffset.y
-        textView.contentOffset = CGPoint(x: 0, y: offsetY + 1)
-        if textView.contentOffset.y > textView.contentSize.height {
-            textView.contentOffset = .zero
-        }
-    }
-
-    private func configureForClockRefreshRate(_ displayLink: CADisplayLink) {
-        let maximumFramesPerSecond = UIScreen.main.maximumFramesPerSecond
-        let targetFramesPerSecond = max(60, maximumFramesPerSecond)
-
-        if #available(iOS 15.0, *) {
-            let target = Float(targetFramesPerSecond)
-            // 开启时强拉到 target；关闭时释放 minimum，让系统自适应，避免继续全局解锁 120。
-            displayLink.preferredFrameRateRange = CAFrameRateRange(
-                minimum: FrameRatePreference.isHighRefreshEnabled ? target : 30,
-                maximum: target,
-                preferred: FrameRatePreference.preferredFrameRateValue(target: target)
-            )
-        } else {
-            displayLink.preferredFramesPerSecond = targetFramesPerSecond
-        }
     }
 
     @objc private func handleFrameRatePreferenceDidChange() {
-        if let clockDisplayLink {
-            configureForClockRefreshRate(clockDisplayLink)
-            pendingMeasuredPiPFPS = nil
-            pendingMeasuredPiPFPSCount = 0
-            pendingMeasuredPiPFPSStartedAt = nil
-            lastClockOverlayFPSText = ""
-            if !FrameRatePreference.isHighRefreshEnabled, measuredPiPFPS > FrameRatePreference.targetFrameRate {
-                measuredPiPFPS = FrameRatePreference.targetFrameRate
-                updateClockOverlay(timestamp: CACurrentMediaTime(), forceNetworkSample: true)
-            }
-        }
         if !FrameRatePreference.isHighRefreshEnabled {
             stopPlayerLayerActivityDisplayLink(reason: "强制120关闭")
             playerLayer?.player?.pause()
@@ -4012,33 +4316,13 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     }
 
     @objc private func updateClockLabel() {
+        checkWidgetRecovery(frameTime: CACurrentMediaTime())
         let shouldRun = isContentExtremeModeEnabled ? shouldRunLowCostPiPContentUpdates : shouldRunPiPContentUpdates
         guard shouldRenderClockMode, shouldRun else {
             stopClockTimer()
             return
         }
-        updateClockOverlay(timestamp: CACurrentMediaTime(), forceNetworkSample: !isContentExtremeModeEnabled)
-    }
-
-    @objc private func updateClockDisplay(_ displayLink: CADisplayLink) {
-        guard shouldRenderClockMode, shouldRunPiPContentUpdates else {
-            stopClockTimer()
-            return
-        }
-        logBackgroundClockDiagnosticsIfNeeded(displayLink)
-        updateMeasuredFPS(from: displayLink)
-        updateClockOverlay(timestamp: displayLink.timestamp, forceNetworkSample: false)
-    }
-
-    // FPS 探针：只读时间戳，不修改任何 CALayer/UIView，不触发合成器
-    // 强制 120 开启时保留低频采样，关闭时改回 clockDisplayLink 实测。
-    @objc private func updateFPSProbe(_ displayLink: CADisplayLink) {
-        guard shouldRenderClockMode, shouldRunPiPContentUpdates else {
-            fpsProbeDisplayLink?.invalidate()
-            fpsProbeDisplayLink = nil
-            return
-        }
-        updateMeasuredFPS(from: displayLink)
+        renderInlineClock()
     }
 
     override func observeValue(forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey : Any]?, context: UnsafeMutableRawPointer?) {
@@ -4047,15 +4331,28 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             DispatchQueue.main.async { [weak self, weak observed] in
                 guard let self, let observed, observed === self.pipController else { return }
                 let isSuspended = observed.isPictureInPictureSuspended
+                #if SELF_ISLAND
+                if #available(iOS 16.1, *) { SelfIsland.shared.suspensionChanged() }
+                #endif
+                self.logPiPControlsTrace(isSuspended ? "suspended" : "suspension cleared")
+                if isSuspended {
+                    self.cancelWidgetRetry()
+                    self.publishCurrentWidget()
+                } else {
+                    self.publishCurrentWidget(recoveryReason: self.widgetRecovery.pendingUnlock ? "unlock" : "resumed")
+                    self.samplePiPControls("resumed")
+                    self.repairControlsAfterTransition("resumed")
+                }
                 self.logPiPCompetitionProbe("suspended changed to \(isSuspended)")
-                AppDebugLogger.log("PiP suspend state changed: \(isSuspended), height=\(self.formattedHeight(self.clampedPiPHeight)), clock=\(self.shouldRenderClockMode), scroll=\(self.isScrollingEnabled)")
+                AppDebugLogger.log("PiP suspend state changed: \(isSuspended), height=\(self.formattedHeight(self.clampedPiPHeight)), clock=\(self.shouldRenderClockMode)")
                 if self.shouldUsePlayerLayerPiPCompatibility {
+                    if self.playerClock != nil { self.updateVisibilityDrivenContentRefresh(reason: "PlayerLayer suspension") }
                     self.updateDiagnosticsPiPState()
                     return
                 }
                 defer { self.updateVisibilityDrivenContentRefresh(reason: "public suspension changed") }
                 if isSuspended {
-                    self.stopDisplayLinks()
+                    self.clockOverlayView?.resetReadings()
                     self.stopClockTimer()
                     self.updateBackingPlayerPlaybackForCurrentMode()
                     self.recoverPlayerLayerPipelineIfNeeded(reason: "PiP侧边吸附")
@@ -4064,8 +4361,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
                 } else {
                     if self.shouldRenderClockMode {
                         self.startClockTimerIfNeeded()
-                    } else if self.isScrollingEnabled {
-                        self.startDisplayLinks()
                     }
                     self.updateBackingPlayerPlaybackForCurrentMode()
                     self.recoverPlayerLayerPipelineIfNeeded(reason: "PiP离开侧边吸附")
@@ -4092,202 +4387,20 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         commitPiPHeight(currentMinimumPiPHeight)
     }
 
-    private func logBackgroundClockDiagnosticsIfNeeded(_ displayLink: CADisplayLink) {
-        let isSuspended = isPiPSuspendedAtSide
-        if lastLoggedPiPSuspendedAtSide != isSuspended {
-            lastLoggedPiPSuspendedAtSide = isSuspended
-            if let clockDisplayLink {
-                configureForClockRefreshRate(clockDisplayLink)
-            }
-            AppDebugLogger.log("PiP suspended state changed: \(isSuspended)")
-        }
-        guard UIApplication.shared.applicationState == .background else {
-            lastBackgroundClockDiagnosticsTimestamp = nil
-            return
-        }
-        if let lastBackgroundClockDiagnosticsTimestamp,
-           displayLink.timestamp - lastBackgroundClockDiagnosticsTimestamp < 5.0 {
-            return
-        }
-        lastBackgroundClockDiagnosticsTimestamp = displayLink.timestamp
-        let interval = displayLink.targetTimestamp - displayLink.timestamp
-        let instantFPS = interval > 0.001 ? Int((1.0 / interval).rounded()) : 0
-        AppDebugLogger.log(
-            "后台时间悬浮窗采样：suspended=\(isSuspended),height=\(formattedHeight(clampedPiPHeight)),instantFPS=\(instantFPS),measuredFPS=\(measuredPiPFPS),timestamp=\(String(format: "%.3f", displayLink.timestamp))"
-        )
-    }
-
-    private func updateMeasuredFPS(from displayLink: CADisplayLink) {
-        let frameInterval = displayLink.targetTimestamp - displayLink.timestamp
-        guard frameInterval > 0.001 else { return }
-
-        let instantFPS = Int((1.0 / frameInterval).rounded())
-        let normalizedFPS = normalizedMeasuredFPS(instantFPS)
-
-        // 调试日志：查看 DisplayLink 实际读到的刷新率
-        if measuredPiPFPS != normalizedFPS {
-            AppDebugLogger.log("FPS probe: instant=\(instantFPS), normalized=\(normalizedFPS), current=\(measuredPiPFPS), force120Hz=\(FrameRatePreference.isHighRefreshEnabled)")
-        }
-
-        if measuredPiPFPS == 0 {
-            measuredPiPFPS = normalizedFPS
-            pendingMeasuredPiPFPS = nil
-            pendingMeasuredPiPFPSCount = 0
-            pendingMeasuredPiPFPSStartedAt = nil
-            return
-        }
-
-        guard normalizedFPS != measuredPiPFPS else {
-            pendingMeasuredPiPFPS = nil
-            pendingMeasuredPiPFPSCount = 0
-            pendingMeasuredPiPFPSStartedAt = nil
-            return
-        }
-
-        if pendingMeasuredPiPFPS == normalizedFPS {
-            pendingMeasuredPiPFPSCount += 1
-        } else {
-            pendingMeasuredPiPFPS = normalizedFPS
-            pendingMeasuredPiPFPSCount = 1
-            pendingMeasuredPiPFPSStartedAt = displayLink.timestamp
-        }
-
-        let confirmation = fpsConfirmationRequirement(
-            from: measuredPiPFPS,
-            to: normalizedFPS,
-            forceHighRefreshEnabled: FrameRatePreference.isHighRefreshEnabled
-        )
-        let pendingDuration = displayLink.timestamp - (pendingMeasuredPiPFPSStartedAt ?? displayLink.timestamp)
-        if pendingMeasuredPiPFPSCount >= confirmation.count && pendingDuration >= confirmation.duration {
-            measuredPiPFPS = normalizedFPS
-            pendingMeasuredPiPFPS = nil
-            pendingMeasuredPiPFPSCount = 0
-            pendingMeasuredPiPFPSStartedAt = nil
-        }
-    }
-
-    private func fpsConfirmationRequirement(
-        from currentFPS: Int,
-        to candidateFPS: Int,
-        forceHighRefreshEnabled: Bool
-    ) -> (count: Int, duration: CFTimeInterval) {
-        guard candidateFPS > currentFPS else { return (3, 0) }
-
-        if forceHighRefreshEnabled, candidateFPS >= 120 {
-            return (3, 0.02)
-        }
-
-        if candidateFPS >= 120 {
-            if currentFPS <= 60 {
-                return (8, 0.18)
-            }
-            return (24, 0.9)
-        }
-        return (5, 0.12)
-    }
-
-    private var displayedFPS: Int {
-        return measuredPiPFPS
-    }
-
-    private func updateClockOverlay(timestamp: CFTimeInterval, forceNetworkSample: Bool) {
-        guard let clockOverlayView else { return }
-        if !isContentExtremeModeEnabled {
-            updateClockMetrics(timestamp: timestamp, forceNetworkSample: forceNetworkSample)
-        }
+    private func renderInlineClock(fallback: CADisplayLink? = nil) {
+        guard let clockOverlayView, shouldRenderClockMode, !isPiPSuspendedAtSide,
+              observedStashedOrUnderLock != true, !visibilityProtectedDataUnavailable else { return }
+        let wholeSeconds = isContentExtremeModeEnabled
+        let driver = (tabBarController as? MainTabBarController)?.refreshDisplayLink
         let now = Date()
-        let renderTick = isContentExtremeModeEnabled
-            ? Int(now.timeIntervalSince1970.rounded(.down))
-            : Int((now.timeIntervalSince1970 * 10).rounded(.down))
-        let fpsText = (isContentExtremeModeEnabled || isHiddenReferenceSession) ? "" : "\(displayedFPS)Hz"
-        let networkText = isContentExtremeModeEnabled ? "" : currentNetworkSpeedText
-        guard forceNetworkSample
-            || renderTick != lastClockRenderTick
-            || fpsText != lastClockOverlayFPSText
-            || networkText != lastClockOverlayNetworkText else {
-            return
+        let tick = Int(now.timeIntervalSince1970 * (wholeSeconds ? 1 : 10))
+        if !wholeSeconds || lastClockRenderTick != tick,
+           let link = driver ?? fallback ?? nativeContentDisplayLink {
+            _ = clockOverlayView.observe(link)
         }
-
-        let timeText = clockFormatter.string(from: now)
-        guard timeText != lastClockOverlayTimeText
-            || fpsText != lastClockOverlayFPSText
-            || networkText != lastClockOverlayNetworkText else {
-            return
-        }
-        lastClockRenderTick = renderTick
-        lastClockOverlayTimeText = timeText
-        lastClockOverlayFPSText = fpsText
-        lastClockOverlayNetworkText = networkText
-        clockLabel?.text = timeText
-        clockOverlayView.update(time: timeText, fps: fpsText, network: networkText)
-    }
-
-    private func updateClockMetrics(timestamp: CFTimeInterval, forceNetworkSample: Bool) {
-        guard !isExtremeSilentModeEnabled else { return }
-        if forceNetworkSample {
-            updateNetworkSpeed(force: true)
-            lastClockNetworkTimestamp = timestamp
-        } else if let lastClockNetworkTimestamp {
-            let networkElapsed = timestamp - lastClockNetworkTimestamp
-            if networkElapsed >= clockNetworkMeasureInterval {
-                updateNetworkSpeed(force: true)
-                self.lastClockNetworkTimestamp = timestamp
-            }
-        } else {
-            lastClockNetworkTimestamp = timestamp
-        }
-    }
-
-    private func normalizedMeasuredFPS(_ rawFPS: Int) -> Int {
-        let hardwareMaximum = max(60, UIScreen.main.maximumFramesPerSecond)
-        let clampedFPS = min(max(30, rawFPS), hardwareMaximum)
-        let standardRates = [30, 45, 60, 75, 80, 90, 100, 120].filter { $0 <= hardwareMaximum }
-        guard let nearest = standardRates.min(by: { abs($0 - clampedFPS) < abs($1 - clampedFPS) }) else {
-            return clampedFPS
-        }
-        let distance = abs(nearest - clampedFPS)
-        if distance <= 5 {
-            return nearest
-        }
-        return Int((Double(clampedFPS) / 5.0).rounded() * 5.0)
-    }
-
-    private func updateNetworkSpeed(force: Bool) {
-        guard let sample = NetworkTrafficSample.current() else { return }
-        guard let lastNetworkSample else {
-            self.lastNetworkSample = sample
-            return
-        }
-        let elapsed = sample.timestamp.timeIntervalSince(lastNetworkSample.timestamp)
-        guard force || elapsed >= 1 else { return }
-        guard elapsed > 0 else {
-            self.lastNetworkSample = sample
-            return
-        }
-        let upload = Double(sample.sentBytes.subtractingReportingOverflow(lastNetworkSample.sentBytes).partialValue) / elapsed
-        let download = Double(sample.receivedBytes.subtractingReportingOverflow(lastNetworkSample.receivedBytes).partialValue) / elapsed
-        guard upload < 100 * 1024 * 1024, download < 100 * 1024 * 1024 else {
-            self.lastNetworkSample = sample
-            return
-        }
-        currentNetworkSpeedText = "↑\(formatNetworkSpeed(max(0, upload))) ↓\(formatNetworkSpeed(max(0, download)))"
-        self.lastNetworkSample = sample
-    }
-
-    private func formatNetworkSpeed(_ bytesPerSecond: Double) -> String {
-        if bytesPerSecond >= 100 * 1024 * 1024 {
-            return "\(Int((bytesPerSecond / 1024 / 1024).rounded()))MB"
-        }
-        if bytesPerSecond >= 1024 * 1024 {
-            return String(format: "%.1fMB", bytesPerSecond / 1024 / 1024)
-        }
-        if bytesPerSecond >= 100 * 1024 {
-            return "\(Int((bytesPerSecond / 1024).rounded()))KB"
-        }
-        if bytesPerSecond >= 1024 {
-            return String(format: "%.0fKB", bytesPerSecond / 1024)
-        }
-        return "\(Int(bytesPerSecond.rounded()))B"
+        guard lastClockRenderTick != tick else { return }
+        lastClockRenderTick = tick
+        if shouldPreviewPiPHeightLive { clockOverlayView.render(at: now) }
     }
 
     private func startPiPSmoothly(preservingMinimumHeight: Bool = false) {
@@ -4304,12 +4417,29 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             isPiPActiveForUI = pipController.isPictureInPictureActive
             return
         }
-        if !preservingMinimumHeight || !isHiddenReferenceSession {
-            restoreMinimumRememberedHeightIfNeeded()
+        // Shortcut and legacy retries can bypass the home screen's preparation check.
+        if needsFreshNativeController, !preparePiPInfrastructureIfNeeded() {
+            resetPiPStartStateAfterFailure()
+            return
+        }
+        if usesIOS15NativeContentRefresh {
+            let reuse = lastStartedGeneration == pipControllerGeneration
+            AppDebugLogger.logRuntime("PiP controller start: generation=\(pipControllerGeneration), reused=\(reuse)")
+            lastStartedGeneration = pipControllerGeneration
+        }
+        if !didRetryLegacyPiPStart { legacyRetryHeight = nil }
+        if preservingMinimumHeight && clampedPiPHeight != currentMinimumPiPHeight {
+            commitPiPHeight(currentMinimumPiPHeight)
+        } else if !preservingMinimumHeight && !didRetryLegacyPiPStart {
+            applyNormalStartHeightIfNeeded()
+        }
+        if isPiPVisuallyHidden, let content = videoCallContentController {
+            content.preferredContentSize = currentPiPSize
+            content.view.frame = CGRect(origin: .zero, size: currentPiPSize)
         }
         beginPiPTransition(expectedActive: true, reason: "start smooth")
         isStoppingPiP = false
-        AppDebugLogger.log("Start PiP smoothly, legacy=\(needsLegacyPiPCompatibility), size=\(Int(currentPiPSize.width))x\(Int(currentPiPSize.height))")
+        AppDebugLogger.log("Start PiP smoothly, legacy=\(needsLegacyPiPCompatibility), size=\(currentPiPSize)")
         prepareCustomViewForPiPStart()
         restorePiPVisualSurfaces()
         showPiPContentForOpening()
@@ -4330,7 +4460,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             isPiPActiveForUI = pipController.isPictureInPictureActive
             return
         }
-        restoreMinimumRememberedHeightIfNeeded()
         captureWindowsBeforePiPStart()
         beginPiPTransition(expectedActive: true, reason: "start legacy")
         isStoppingPiP = false
@@ -4406,17 +4535,17 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.85, execute: workItem)
     }
 
-    private func restoreMinimumRememberedHeightIfNeeded() {
-        guard !shouldUsePlayerLayerPiPCompatibility, clampedPiPHeight <= minPiPHeight + 0.01 else { return }
-        pipHeight = compactPiPHeight
-        isCompactPiPStyle = true
+    private func applyNormalStartHeightIfNeeded() {
+        guard !shouldUsePlayerLayerPiPCompatibility else { return }
+        let saved = remembersPiPHeight ? UserDefaults.standard.object(forKey: userDefaultsPiPHeightKey) as? NSNumber : nil
+        let target = saved.map { clampedHeight(CGFloat($0.doubleValue)) } ?? (clampedPiPHeight <= 1.01 ? clampedPiPHeight : compactPiPHeight)
+        guard clampedPiPHeight != target else { return }
+        pipHeight = target
+        isCompactPiPStyle = abs(target - compactPiPHeight) < 0.5
         updatePiPSourceGeometry()
         videoCallContentController?.preferredContentSize = currentPiPSize
         reloadPlayerItemIfNeededForCurrentSize()
         configureRunningText()
-        if remembersPiPHeight {
-            saveCurrentPiPHeightPreference()
-        }
         updateHomeView()
     }
 
@@ -4438,7 +4567,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         isStoppingPiP = true
         pendingPiPStartWorkItem?.cancel()
         pipStartTimeoutWorkItem?.cancel()
-        stopDisplayLinks()
         stopClockTimer()
         stopPlayerLayerActivityDisplayLink(reason: "手动关闭悬浮窗")
         if shouldUseVideoCallOffscreenCloseAnimation {
@@ -4634,7 +4762,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     private func isControlOutsideCustomPiPContent(_ control: UIControl) -> Bool {
         var current: UIView? = control
         while let view = current {
-            if view === customView || view === textView || view === clockOverlayView || view === clockLabel {
+            if view === customView || view === textView || view === clockOverlayView {
                 return false
             }
             current = view.superview
@@ -4718,7 +4846,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             }
 
             // Auto Layout can round a 0.1pt source to zero pixels; do not enlarge the experiment's source.
-            let acceptsSubpixelSource = self.isHiddenReferenceSession && self.isPiPVisuallyHidden
+            let acceptsSubpixelSource = !self.shouldUsePlayerLayerPiPCompatibility && self.clampedPiPHeight <= 1.01
                 && pipSourceView.bounds.width > 0
             let sourceReady = (!pipSourceView.bounds.isEmpty || acceptsSubpixelSource)
                 && pipSourceView.window != nil
@@ -4802,6 +4930,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
                 return
             }
             self.logIOS15PiPStartupCheckpoint("startup timeout", controller: pipController)
+            self.retireNativeController(reason: "startup timeout")
             if self.retryPiPStartWithLegacyControlsStyleFallbackIfNeeded(reason: "画中画启动超时") {
                 return
             }
@@ -4821,6 +4950,8 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     }
 
     private func resetPiPStartStateAfterFailure(preservingShortcutRetry: Bool = false) {
+        cancelClockCorrection()
+        retireNativeController(reason: preservingShortcutRetry ? "shortcut retry" : "startup failure")
         cancelBackingVideoJob()
         if !preservingShortcutRetry {
             shouldHidePiPAfterShortcutStart = false
@@ -4849,7 +4980,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             finishPiPRuntimeSession()
         }
         if pipController?.isPictureInPictureActive != true {
-            stopDisplayLinks()
             BackgroundTaskManager.shared.stopPlay()
             pauseBackingPlayerIfIdle()
             releaseTransientPlayerLayerPiPAudioSession(reason: "PiP启动失败恢复")
@@ -4899,7 +5029,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             else {
                 return
             }
-            self.startPiPSmoothly()
+            self.startPiPSmoothly(preservingMinimumHeight: self.shortcutRetryPreservesMinimumHeight)
         }
         pendingPiPStartWorkItem = retry
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: retry)
@@ -4907,10 +5037,12 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     }
 
     private func retryLegacyPiPStartIfNeeded(reason: String) -> Bool {
-        guard needsLegacyPiPCompatibility, !shouldUsePlayerLayerPiPCompatibility, !didRetryLegacyPiPStart else {
+        guard needsLegacyPiPCompatibility, !shouldUsePlayerLayerPiPCompatibility, !didRetryLegacyPiPStart,
+              !shortcutRetryPreservesMinimumHeight else {
             return false
         }
         didRetryLegacyPiPStart = true
+        retireNativeController(reason: "legacy retry")
         pendingPiPStartWorkItem?.cancel()
         pipStartTimeoutWorkItem?.cancel()
         pendingPiPStartWorkItem = nil
@@ -4918,6 +5050,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
 
         print("\(reason)，低版本兼容模式重试一次")
         AppDebugLogger.log("\(reason), retry legacy compatibility once")
+        if clampedPiPHeight <= 1.01 { legacyRetryHeight = clampedPiPHeight }
         pipHeight = compactPiPHeight
         isCompactPiPStyle = true
         updatePiPSourceGeometry()
@@ -5084,8 +5217,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             customView.layer.opacity = 0
             textView.alpha = 0
             textView.layer.opacity = 0
-            clockLabel?.alpha = 0
-            clockLabel?.layer.opacity = 0
             clockOverlayView?.alpha = 0
             clockOverlayView?.layer.opacity = 0
             customView.superview?.layoutIfNeeded()
@@ -5100,16 +5231,13 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         }
         if shouldRenderClockMode {
             updateClockAppearance()
-            updateClockOverlay(timestamp: CACurrentMediaTime(), forceNetworkSample: true)
+            renderInlineClock()
         }
         UIView.performWithoutAnimation {
             textView.alpha = 1
-            clockLabel?.alpha = 0
-            clockLabel?.isHidden = true
             customView.alpha = 1
             customView.layer.opacity = 1
             textView.layer.opacity = textView.isHidden ? 0 : 1
-            clockLabel?.layer.opacity = 0
             clockOverlayView?.layer.opacity = (shouldRenderClockMode && !isPiPVisuallyHidden) ? 1 : 0
             clockOverlayView?.alpha = (shouldRenderClockMode && !isPiPVisuallyHidden) ? 1 : 0
             customView.superview?.layoutIfNeeded()
@@ -5220,7 +5348,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     private func configureRunningText() {
         defer { updateVisibilityDrivenContentRefresh(reason: "content mode or height changed") }
         if isHiddenReferenceSession {
-            stopDisplayLinks()
             stopClockTimer()
             applyHiddenReferenceContentAppearance()
             configureHiddenReferenceRenderProbe(reason: "content mode or height changed")
@@ -5228,22 +5355,18 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         }
         guard let textView else { return }
         if shouldUsePlayerLayerPiPCompatibility && !shouldAttachCustomViewInPlayerLayerPiP {
-            stopDisplayLinks()
             stopClockTimer()
             customView?.removeFromSuperview()
             textView.isHidden = true
-            clockLabel?.isHidden = true
             clockOverlayView?.isHidden = true
             return
         }
         if isPiPVisuallyHidden {
-            stopDisplayLinks()
             stopClockTimer()
             applyStableVideoCallHiddenSurface()
             return
         }
         if shouldRenderClockMode {
-            stopDisplayLinks()
             customView?.backgroundColor = .white
             customView?.layer.backgroundColor = UIColor.white.cgColor
             customView?.layer.opacity = 1
@@ -5260,9 +5383,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             textView.isHidden = true
             textView.alpha = 0
             textView.layer.opacity = 0
-            clockLabel?.isHidden = true
-            clockLabel?.alpha = 0
-            clockLabel?.layer.opacity = 0
             clockOverlayView?.isHidden = false
             clockOverlayView?.alpha = 1
             clockOverlayView?.layer.opacity = 1
@@ -5281,16 +5401,9 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         customView?.layer.opacity = 1
         customView?.layer.isOpaque = true
         customView?.isOpaque = true
-        clockLabel?.isHidden = true
-        clockLabel?.alpha = 0
-        clockLabel?.layer.opacity = 0
         clockOverlayView?.isHidden = true
         clockOverlayView?.alpha = 0
         clockOverlayView?.layer.opacity = 0
-        clockLabel?.backgroundColor = .clear
-        clockLabel?.layer.backgroundColor = UIColor.clear.cgColor
-        clockLabel?.isOpaque = false
-        clockLabel?.layer.isOpaque = false
         pipSourceView?.backgroundColor = .clear
         pipSourceView?.layer.backgroundColor = UIColor.clear.cgColor
         pipSourceView?.isOpaque = false
@@ -5310,29 +5423,14 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         textView.isOpaque = true
         textView.setContentOffset(.zero, animated: false)
         textView.layoutIfNeeded()
-        if isScrollingEnabled, !isContentExtremeModeEnabled, shouldPreviewPiPHeightLive {
-            startDisplayLinks()
-        } else {
-            stopDisplayLinks()
-        }
     }
 
     private func updateClockAppearance() {
-        guard let clockLabel else { return }
         let shouldHideClockSurface = isPiPVisuallyHidden
-        let fontSize = min(max(clampedPiPHeight * 0.74, 18), 58)
-        clockLabel.font = .monospacedDigitSystemFont(ofSize: fontSize, weight: .black)
-        clockLabel.textColor = shouldHideClockSurface ? .clear : .black
-        clockLabel.backgroundColor = shouldHideClockSurface ? .clear : .white
-        clockLabel.layer.backgroundColor = (shouldHideClockSurface ? UIColor.clear : UIColor.white).cgColor
-        clockLabel.isHidden = true
-        clockLabel.alpha = 0
-        clockLabel.layer.opacity = 0
-        clockLabel.layer.isOpaque = false
-        clockLabel.isOpaque = false
-        clockOverlayView?.configure(height: clampedPiPHeight, hidden: shouldHideClockSurface)
-        customView?.backgroundColor = shouldHideClockSurface ? .clear : .white
-        customView?.layer.backgroundColor = (shouldHideClockSurface ? UIColor.clear : UIColor.white).cgColor
+        clockOverlayView?.configure(height: clampedPiPHeight, hidden: shouldHideClockSurface,
+                                    style: .saved, saver: isContentExtremeModeEnabled)
+        lastClockRenderTick = -1
+        customView?.backgroundColor = clockOverlayView?.backgroundColor
         customView?.layer.opacity = shouldHideClockSurface ? 0 : 1
         customView?.layer.isOpaque = !shouldHideClockSurface
         customView?.isOpaque = !shouldHideClockSurface
@@ -5352,68 +5450,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         textView?.layer.isOpaque = false
         textView?.textColor = .clear
         textView?.isOpaque = false
-        updateClockOverlay(timestamp: CACurrentMediaTime(), forceNetworkSample: true)
-    }
-
-    private func toggleScrolling() {
-        guard !isContentExtremeModeEnabled else {
-            showMessage(L10n.text("内容极限模式下已固定为静态文本", "Text is fixed in content extreme mode."))
-            return
-        }
-        guard !isClockModeEnabled else {
-            AppDebugLogger.log("Ignore text scrolling toggle while clock mode is enabled")
-            return
-        }
-        DiagnosticsRuntimeState.recordUserAction(isScrollingEnabled ? "关闭悬浮窗内容滚动" : "开启悬浮窗内容滚动")
-        isScrollingEnabled.toggle()
-        AppDebugLogger.log("PiP text scrolling changed, enabled=\(isScrollingEnabled)")
-        if isHiddenReferenceSession {
-            AppDebugLogger.log("PiP content-only scrolling toggle: \(hiddenReferenceRenderView?.diagnosticSummary ?? "render view pending"); content-update link retained")
-        }
-        if isScrollingEnabled, !shouldRenderClockMode {
-            if pipController?.isPictureInPictureActive == true {
-                startDisplayLinks()
-            }
-        } else {
-            stopDisplayLinks()
-        }
-    }
-
-    private func setClockMode(_ isEnabled: Bool) {
-        DiagnosticsRuntimeState.recordUserAction(isEnabled ? "切换为时分秒悬浮窗" : "切换为文本悬浮窗")
-        if isEnabled {
-            guard isClockModeFeatureEnabled else {
-                UserDefaults.standard.set(false, forKey: userDefaultsClockModeEnabledKey)
-                isClockModeEnabled = false
-                prefersTextScrolling = true
-                UserDefaults.standard.set(true, forKey: userDefaultsScrollingEnabledKey)
-                isScrollingEnabled = true
-                updateHomeView()
-                AppDebugLogger.log("Clock mode blocked below iOS 26 to avoid ProMotion fallback")
-                return
-            }
-            isClockModeEnabled = true
-            isScrollingEnabled = false
-        } else {
-            prefersTextScrolling = true
-            UserDefaults.standard.set(true, forKey: userDefaultsScrollingEnabledKey)
-            isClockModeEnabled = false
-            isScrollingEnabled = true
-        }
-        AppDebugLogger.log("PiP clock mode changed, enabled=\(isClockModeEnabled)")
-        videoCallContentController?.preferredContentSize = currentPiPSize
-        updatePiPSourceGeometry()
-        reloadPlayerItemIfNeededForCurrentSize()
-        if pipController?.isPictureInPictureActive == true {
-            configureRunningText()
-            if !shouldRenderClockMode && isScrollingEnabled && !isContentExtremeModeEnabled {
-                startDisplayLinks()
-            }
-        } else if !shouldRenderClockMode {
-            stopClockTimer()
-        }
-        updateDiagnosticsPiPState()
-        logPiPSurfaceDiagnostics("clock mode changed")
+        renderInlineClock()
     }
 
     private func presentTutorial() {
@@ -5447,7 +5484,53 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         present(editor, animated: true)
     }
 
+    private func presentSelfTool(_ tool: SelfTool) {
+        guard presentedViewController == nil else { return }
+        let panel = SelfToolSheetController(tool)
+        panel.configureAdaptivePageSheet(preferredHeightRatio: 0.58)
+        present(panel, animated: true)
+    }
+
+    private func presentRefreshComparison() {
+        #if PIP_REFRESH_COMPARISON
+        guard usesIOS15NativeContentRefresh, presentedViewController == nil else { return }
+        let panel = PiPRefreshComparisonViewController(
+            readRuntime: { [weak self] in
+                self?.readRefreshComparisonRuntime() ?? PiPRefreshComparisonRuntime(canEdit: false)
+            },
+            onSelect: { [weak self] configuration in self?.applyRefreshComparisonConfiguration(configuration) == true }
+        )
+        panel.configureStrategySheet()
+        present(panel, animated: true)
+        #endif
+    }
+
+    #if PIP_REFRESH_COMPARISON
+    private func applyRefreshComparisonConfiguration(_ configuration: PiPRefreshRequestTrial.Configuration) -> Bool {
+        guard usesIOS15NativeContentRefresh, !isPiPTransitioning || isStoppingPiP else { return false }
+        // Publish both settings together. The content and background drivers own their updates.
+        PiPRefreshRequestTrial.select(configuration)
+        DiagnosticsRuntimeState.recordUserAction("应用刷新实验配置")
+        return true
+    }
+
+    private func readRefreshComparisonRuntime() -> PiPRefreshComparisonRuntime {
+        let phase: PiPRefreshComparisonRuntime.Phase
+        if isStoppingPiP {
+            phase = .stopping
+        } else if isRefreshRequestTrialEligible {
+            phase = .running
+        } else {
+            phase = isPiPTransitioning ? .starting : .idle
+        }
+        return .init(canEdit: usesIOS15NativeContentRefresh && (!isPiPTransitioning || isStoppingPiP),
+                     phase: phase)
+    }
+    #endif
+
     private func previewPiPHeight(_ height: CGFloat) {
+        clockResizeRevision &+= 1
+        pendingStandardCheck = nil
         defer { maintainPiPControlsHidden(reason: "height preview") }
         isPreviewingPiPHeight = true
         pipHeight = clampedHeight(height)
@@ -5456,7 +5539,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             return
         }
         UIView.performWithoutAnimation {
-            videoCallContentController?.preferredContentSize = currentPiPSize
+            applyClockSurface()
             updatePiPSourceGeometry()
             if isHiddenReferenceSession {
                 hiddenReferenceRenderView?.setClockMode(shouldRenderClockMode, isHidden: isPiPVisuallyHidden, height: clampedPiPHeight)
@@ -5473,15 +5556,16 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         }
     }
 
-    private func commitPiPHeight(_ height: CGFloat) {
+    private func commitPiPHeight(_ height: CGFloat, pairedResize: Bool = false, remember: Bool = true) {
         isPreviewingPiPHeight = false
         previewPiPHeight(height)
         isPreviewingPiPHeight = false
         isCompactPiPStyle = abs(clampedPiPHeight - compactPiPHeight) < 0.5
-        if remembersPiPHeight {
+        if clampedPiPHeight != currentMinimumPiPHeight { heightBeforeQuickHide = nil }
+        if remember && remembersPiPHeight {
             saveCurrentPiPHeightPreference()
         }
-        if pipSourceView != nil {
+        if pipSourceView != nil, !pairedResize || !shouldPreviewPiPHeightLive {
             videoCallContentController?.preferredContentSize = currentPiPSize
             updatePiPSourceGeometry()
         }
@@ -5499,6 +5583,12 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         updateDiagnosticsPiPState()
         AppDebugLogger.log("PiP height committed: \(formattedHeight(clampedPiPHeight))")
         logPiPSurfaceDiagnostics("height committed")
+        if isPiPVisuallyHidden, !isStoppingPiP {
+            // Resizing may refresh the system controls even when the proxy cache still says hidden.
+            maintainPiPControlsHidden(reason: "minimum height committed", resubmitAfterTransition: true)
+            logPiPControlsTrace("minimum height committed")
+            samplePiPControls("minimum height")
+        }
     }
 
     private func formattedHeight(_ height: CGFloat) -> String {
@@ -5546,11 +5636,117 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: workItem)
     }
 
+    private func applyClockSurface(opening: Bool = false) {
+        guard let content = videoCallContentController else { return }
+        let target = currentPiPSize
+        if shouldRenderClockMode, target == ClockWindowPreset.roomy.size,
+           isOwnPiPConfirmedActive, opening || content.preferredContentSize != target {
+            content.preferredContentSize = CGSize(width: target.width, height: ClockSizeDraft.defaultSize.height)
+        }
+        content.preferredContentSize = target
+    }
+
+    private func resizeClockWindow(_ size: CGSize, action: ClockResizeAction) {
+        guard isClockModeEnabled else { return }
+        if clockRecovery != .idle || (isPiPTransitioning && pipTransitionExpectedActive == true) {
+            // Only the final choice can be applied to a replacement window.
+            if action != .preview { deferredClockSize = (size, action) }
+            return
+        }
+        if action != .preview, isOwnPiPConfirmedActive, !isPiPTransitioning {
+            recordClockPresentation(opening: false)
+        }
+        let height = clampedHeight(size.height)
+        if action == .preview {
+            if height != clampedPiPHeight { previewPiPHeight(height) }
+            return
+        }
+        let standardTap = action != .commit && size == ClockSizeDraft.defaultSize
+        DiagnosticsRuntimeState.recordUserAction("悬浮窗尺寸：\(formatSize(size))pt")
+        commitPiPHeight(height, pairedResize: true)
+        checkClockPresentation(standardTap ? "standard" : "size")
+    }
+
+    private var clockPreviewSize: CGSize? {
+        guard clockRecovery == .idle, pendingStandardCheck == nil,
+              shouldRenderClockMode, isOwnPiPConfirmedActive, !isPiPTransitioning, !isStoppingPiP,
+              let host = videoCallContentController?.viewIfLoaded, host.window != nil,
+              host.bounds.size != currentPiPSize else { return nil }
+        return host.bounds.size
+    }
+
+    private func resumeCorrectedClock() {
+        guard canCorrectClock, currentPiPSize == ClockSizeDraft.defaultSize, pipController != nil else {
+            resetPiPStartStateAfterFailure()
+            return
+        }
+        clockRecovery = .reopening
+        wantsPiPActive = true
+        updatePiPAutomaticStartPolicy()
+        videoCallContentController?.view.frame = CGRect(origin: .zero, size: currentPiPSize)
+        startPiPSmoothly()
+    }
+
+    private func recordClockPresentation(opening: Bool) {
+        guard isClockModeEnabled, !isPiPSuspendedAtSide, let display = pipSourceView?.window?.screen.bounds.size,
+              let host = videoCallContentController?.viewIfLoaded, host.window != nil else { return }
+        if clockReference?.display != display { clockReference = ClockSizeReference(display: display) }
+        clockReference?.record(host.bounds.size, for: currentPiPSize, opening: opening)
+    }
+
+    private func checkClockPresentation(_ reason: String, first: CGSize? = nil) {
+        guard isClockModeEnabled, let controller = videoCallContentController,
+              shouldPreviewPiPHeightLive, !isStoppingPiP else { return }
+        let target = currentPiPSize
+        let revision = clockResizeRevision
+        let generation = pipControllerGeneration
+        let standard = reason == "standard" && target == ClockSizeDraft.defaultSize
+        if standard { pendingStandardCheck = revision }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (first == nil ? 0.7 : 0.2)) { [weak self, weak controller] in
+            guard let self, self.clockResizeRevision == revision else { return }
+            self.pendingStandardCheck = nil
+            guard let controller, self.videoCallContentController === controller,
+                  self.pipControllerGeneration == generation, self.currentPiPSize == target,
+                  self.isOwnPiPConfirmedActive, !self.isStoppingPiP, !self.isPiPTransitioning,
+                  !self.isPiPSuspendedAtSide, let host = controller.viewIfLoaded, host.window != nil else { return }
+            let actual = host.bounds.size
+            self.recordClockPresentation(opening: reason == "start")
+            AppDebugLogger.logRuntime("Clock resize: target=\(self.formatSize(target)), content=\(self.formatSize(actual)), reason=\(reason)")
+            guard standard, self.clockRecovery == .idle, self.canCorrectClock,
+                  self.wantsPiPActive, self.pipController?.isPictureInPictureActive == true,
+                  let display = self.pipSourceView?.window?.screen.bounds.size,
+                  self.clockReference?.isEnlarged(actual, standard: target, display: display) == true else { return }
+            guard let first else {
+                self.checkClockPresentation(reason, first: actual)
+                return
+            }
+            guard abs(actual.width - first.width) <= 1, abs(actual.height - first.height) <= 1 else { return }
+            self.clockRecovery = .stopping
+            self.stopPiPSmoothly()
+        }
+    }
+
     private func togglePiPStyle() {
         DiagnosticsRuntimeState.recordUserAction("修改悬浮窗样式")
-        let nextHeight = isCompactPiPStyle ? defaultPiPHeight : compactPiPHeight
-        isCompactPiPStyle.toggle()
-        commitPiPHeight(nextHeight)
+        if isClockModeEnabled || hasPlayerClock {
+            let editor = ClockStyleEditor(draft: ClockSizeDraft(height: clampedPiPHeight),
+                                          fixedWidth: hasPlayerClock ? textPiPWidth : nil,
+                                          saver: isContentExtremeModeEnabled, source: { [weak self] in
+                guard let self, self.canObserveClock else { return nil }
+                return self.clockOverlayView
+            }, liveSize: { [weak self] in self?.clockPreviewSize },
+            driver: { [weak self] in (self?.tabBarController as? MainTabBarController)?.refreshDisplayLink },
+            resize: { [weak self] in self?.resizeClockWindow($0, action: $1) },
+            changed: { [weak self] in
+                guard let self else { return }
+                if self.hasPlayerClock { self.updatePlayerClock(); return }
+                guard self.shouldRenderClockMode, self.clockOverlayView != nil else { return }
+                self.updateClockAppearance()
+            })
+            present(UIHostingController(rootView: editor), animated: true)
+            return
+        }
+        presentPiPHeightEditor()
     }
 
     private func showMessage(_ message: String) {
@@ -5631,21 +5827,98 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         AppDebugLogger.log("锁屏音频增强状态重置：\(reason)")
     }
 
+    private var lastWidgetProbe = Date.distantPast
+    private var lastTimelineCheck = Date.distantPast
+
+    @objc private func confirmTimeline(_ note: Notification) {
+        let control = note.name == .selfControlProbe
+        guard PiPWidgetPublisher.enabled, !widgetRecovery.closed, !isStoppingPiP, !isPiPTransitioning,
+              let start = pipRuntimeStartedAt, let controller = pipController, controller.isPictureInPictureActive,
+              control || Date().timeIntervalSince(lastTimelineCheck) >= 1 else { return }
+        if !control { lastTimelineCheck = Date() }
+        PiPWidgetPublisher.confirmForTimeline(start, paused: controller.isPictureInPictureSuspended, forControl: control,
+            late: note.userInfo?["late"] as? Bool == true)
+    }
+
+    @objc private func refreshWidgetOnDemand() {
+        guard Date().timeIntervalSince(lastWidgetProbe) > 0.5, !isPiPTransitioning, !isStoppingPiP else { return }
+        lastWidgetProbe = Date()
+        let active = pipController?.isPictureInPictureActive == true
+        if active, !visibilityProtectedDataUnavailable, UIApplication.shared.isProtectedDataAvailable {
+            publishCurrentWidget()
+        } else if pipRuntimeStartedAt != nil, !widgetRecovery.closed {
+            // Reread the last real proof without changing its timestamp.
+            PiPWidgetPublisher.reloadStatus()
+        } else if !active, pipController?.isPictureInPictureSuspended != true {
+            PiPWidgetPublisher.publish(nil)
+        }
+        AppDebugLogger.logRuntime("Widget manual check: active=\(active)")
+    }
+
+    @objc private func widgetSceneDisconnected(_ notification: Notification) {
+        guard let scene = notification.object as? UIWindowScene, pipRuntimeStartedAt != nil,
+              scene.session.persistentIdentifier == widgetSourceScene else { return }
+        finishWidgetsOnExit()
+        AppDebugLogger.logRuntime("Widget PiP source disconnected")
+    }
+
+    @objc private func finishWidgetsOnExit() {
+        lockedWindowPulse.stop()
+        guard !widgetRecovery.closed else { return }
+        cancelWidgetRetry()
+        widgetRecovery.close()
+        PiPWidgetPublisher.finishOnExit()
+    }
+
     @objc private func handleProtectedDataWillBecomeUnavailable() {
         visibilityProtectedDataUnavailable = true
+        cancelWidgetRetry()
+        widgetRecovery.pendingUnlock = false
+        if PiPWidgetPublisher.enabled, let start = pipRuntimeStartedAt, !widgetRecovery.closed,
+           let controller = pipController {
+            widgetRecovery.pendingUnlock = true
+            AppDebugLogger.logRuntime("Widget lock: retaining last PiP proof")
+            lockedWindowPulse.start { [weak self, weak controller] in
+                guard let self else { return }
+                guard self.visibilityProtectedDataUnavailable,
+                      !self.widgetRecovery.closed, !self.isStoppingPiP,
+                      self.pipRuntimeStartedAt == start, let controller, self.pipController === controller else {
+                    self.lockedWindowPulse.stop()
+                    return
+                }
+                if UIApplication.shared.isProtectedDataAvailable {
+                    AppDebugLogger.logRuntime("Widget unlock recovered by locked pulse")
+                    self.handleProtectedDataDidBecomeAvailable()
+                    return
+                }
+                guard controller.isPictureInPictureActive else { return }
+                let paused = controller.isPictureInPictureSuspended
+                PiPWidgetPublisher.publish(start, suspended: paused, transition: false, heartbeat: true, locked: true)
+                AppDebugLogger.logRuntime("Widget locked PiP proof paused=\(paused)")
+            }
+        }
+        logPiPControlsTrace("protected data becoming unavailable")
         updateVisibilityDrivenContentRefresh(reason: "protected data becoming unavailable")
         AppDebugLogger.logRuntime("收到设备锁定事件：policy=\(currentKeepAlivePolicy.diagnosticsName)，PiP=\(shouldKeepPiPPlaybackAlive)")
         activateLockScreenAudioBoostIfNeeded(reason: "protectedDataWillBecomeUnavailable")
     }
 
     @objc private func handleProtectedDataDidBecomeAvailable() {
+        lockedWindowPulse.stop()
         visibilityProtectedDataUnavailable = false
+        nextWidgetFrameCheck = 0
+        cancelWidgetRetry()
+        widgetRecovery.pendingUnlock = !widgetRecovery.closed && pipRuntimeStartedAt != nil && PiPWidgetPublisher.enabled
+        publishCurrentWidget(recoveryReason: "unlock")
+        logPiPControlsTrace("protected data available")
+        samplePiPControls("unlock")
         updateVisibilityDrivenContentRefresh(reason: "protected data available")
         AppDebugLogger.logRuntime("收到设备解锁事件：policy=\(currentKeepAlivePolicy.diagnosticsName)")
         deactivateLockScreenAudioBoostIfNeeded(reason: "protectedDataDidBecomeAvailable")
     }
 
     @objc private func handleEnterForeground() {
+        lockedWindowPulse.stop()
         print("进入前台")
         startSystemAppearanceFollowTimerIfNeeded()
         if shouldResignForegroundAfterPiPClose {
@@ -5658,6 +5931,11 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         DiagnosticsRuntimeState.updateAppState("即将回前台")
         recoverStalePiPTransitionIfNeeded(reason: "进入前台")
         validateOwnPiPState(reason: "进入前台")
+        if widgetRecovery.closed, widgetSourceScene != nil, isPiPRuntimeActive,
+           !isPiPTransitioning, !isStoppingPiP, wantsPiPActive {
+            widgetRecovery = WidgetRecovery()
+        }
+        if widgetRetry == nil { publishCurrentWidget(recoveryReason: "foreground") }
         if UIApplication.shared.isProtectedDataAvailable {
             deactivateLockScreenAudioBoostIfNeeded(reason: "App回到前台")
         }
@@ -5670,8 +5948,6 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         }
         if shouldRenderClockMode {
             startClockTimerIfNeeded()
-        } else if isScrollingEnabled {
-            startDisplayLinks()
         }
         updateAutoHiddenOverheadState(reason: "进入前台")
         if shouldKeepPiPPlaybackAlive {
@@ -5690,7 +5966,15 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     }
 
     @objc private func handleDidBecomeActive() {
+        if clockRecovery == .waitingForActive { resumeCorrectedClock() }
+        #if SELF_ISLAND
+        if #available(iOS 16.1, *) { SelfIsland.shared.appear() }
+        #endif
+        repairControlsAfterTransition("foreground")
         visibilityProtectedDataUnavailable = !UIApplication.shared.isProtectedDataAvailable
+        if widgetRecovery.pendingUnlock && (widgetActive || isPiPSuspendedAtSide) {
+            publishCurrentWidget(recoveryReason: "unlock")
+        }
         updateVisibilityDrivenContentRefresh(reason: "App became active")
         if UIApplication.shared.isProtectedDataAvailable {
             deactivateLockScreenAudioBoostIfNeeded(reason: "App已活跃")
@@ -5702,6 +5986,11 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     }
 
     @objc private func handleEnterBackground() {
+        if clockRecovery == .waitingForActive { resetPiPStartStateAfterFailure() }
+        PiPWidgetPublisher.finishStartup()
+        #if SELF_ISLAND
+        if #available(iOS 16.1, *) { SelfIsland.shared.background() }
+        #endif
         print("进入后台")
         stopSystemAppearanceFollowTimer()
         if shouldResignForegroundAfterPiPClose {
@@ -5719,6 +6008,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         updateDiagnosticsPiPState()
         PowerUsageLogger.markBackgroundStart()
         AppDebugLogger.logRuntime("Enter background, keepAlive=\(shouldKeepPiPPlaybackAlive), policy=\(currentKeepAlivePolicy.diagnosticsName)")
+        if playerClock != nil { updateVisibilityDrivenContentRefresh(reason: "PlayerLayer background") }
         guard shouldKeepPiPPlaybackAlive else {
             BackgroundTaskManager.shared.stopPlay()
             PowerUsageLogger.markKeepAliveStop()
@@ -5728,14 +6018,17 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             updateDisplaySleepDiagnostics(reason: "进入后台未保活", shouldLog: true)
             return
         }
+        if widgetActive {
+            let handoff = widgetRecovery.pendingStartupHandoff
+            widgetRecovery.pendingStartupHandoff = false
+            if handoff { AppDebugLogger.logRuntime("Widget startup: background handoff") }
+            publishCurrentWidget(transition: handoff)
+        }
         beginBackgroundTaskIfNeeded()
         KeepAliveLogger.markEnterBackground(mode: currentKeepAlivePolicy.diagnosticsName)
         keepPlaybackAlive()
         if shouldRenderClockMode {
-            stopDisplayLinks()
             startClockTimerIfNeeded()
-        } else if isScrollingEnabled {
-            startDisplayLinks()
         }
         updateAutoHiddenOverheadState(reason: "进入后台")
         updateDisplaySleepDiagnostics(reason: "进入后台保活", shouldLog: true)
@@ -5825,6 +6118,8 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
 
     func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         guard pictureInPictureController === pipController else { return }
+        if #available(iOS 16.0, *) { pipControlsTraceSessionID = UUID() }
+        logPiPControlsTrace("willStart")
         logIOS15PiPStartupCheckpoint("willStart callback", controller: pictureInPictureController)
         pipCoexistenceExperiment.checkpoint("willStart")
         AppDebugLogger.log("画中画初始化后，应用窗口数：\(allApplicationWindows().count)")
@@ -5837,10 +6132,15 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
 
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         guard pictureInPictureController === pipController else { return }
+        if #available(iOS 16.0, *), pipControlsTraceSessionID == nil { pipControlsTraceSessionID = UUID() }
+        logPiPControlsTrace("didStart before maintenance")
         isStoppingMaintainedControls = false
         pipCoexistenceExperiment.onPostStartStateApplied = { [weak self, weak pictureInPictureController] in
             guard let self, let pictureInPictureController else { return }
             self.maintainPiPControlsHidden(reason: "post-start state applied", controller: pictureInPictureController, resubmitAfterTransition: true)
+            if pictureInPictureController === self.pipController {
+                self.logPiPControlsTrace("post-start state applied")
+            }
         }
         logIOS15PiPStartupCheckpoint("didStart callback", controller: pictureInPictureController)
         configureHiddenReferenceRenderProbe(reason: "didStart")
@@ -5850,6 +6150,9 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         pipStartTimeoutWorkItem?.cancel()
         pendingPiPStartWorkItem = nil
         pipStartTimeoutWorkItem = nil
+        if didRetryLegacyPiPStart && remembersPiPHeight && !shouldHidePiPAfterShortcutStart {
+            applyNormalStartHeightIfNeeded()
+        }
         didRetryLegacyPiPStart = false
         cancelShortcutPiPStartRetry()
         wantsPiPActive = true
@@ -5862,6 +6165,10 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         hasPrimedPlayerLayerPiPStart = false
         isOwnPiPConfirmedActive = true
         isPiPActiveForUI = true
+        let resumedClock = clockRecovery == .reopening
+        clockRecovery = .idle
+        if !resumedClock { clockReference = nil }
+        recordClockPresentation(opening: true)
         if currentKeepAlivePolicy.usesAudioWhileLocked,
            !UIApplication.shared.isProtectedDataAvailable,
            !shouldUsePlayerLayerPiPCompatibility {
@@ -5869,16 +6176,21 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             AppDebugLogger.log("PiP启动时设备已锁定，锁屏音频增强-BETA立即生效")
         }
         beginPiPRuntimeSession()
+        if playerClock != nil { updateVisibilityDrivenContentRefresh(reason: "PlayerLayer started") }
         updateContinuousDiagnosticsForStableVideoCall(reason: "PiP启动完成")
-        startDisplayLinks()
+        if usesIOS15NativeContentRefresh { updateNativeContentRefresh() }
         settlePlayerLayerPiPAfterStart()
         startPlayerLayerActivityDisplayLinkIfNeeded(reason: "PiP启动完成")
         if !shouldUsePlayerLayerPiPCompatibility {
             keepPlaybackAlive()
         }
         updateAutoHiddenOverheadState(reason: "PiP启动完成")
-        PowerUsageLogger.markPiPStart()
-        KeepAliveLogger.markPiPStarted(mode: currentKeepAlivePolicy.diagnosticsName)
+        if resumedClock {
+            publishCurrentWidget(recoveryReason: "resize")
+        } else {
+            PowerUsageLogger.markPiPStart()
+            KeepAliveLogger.markPiPStarted(mode: currentKeepAlivePolicy.diagnosticsName)
+        }
         LightweightRuntimeDiagnostics.recordPiPCheckpoint(
             reason: "PiP启动完成",
             isActive: true,
@@ -5895,6 +6207,12 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         hidePiPForCurrentSuspendedStateIfNeeded(reason: "PiP启动后已吸附")
         performDeferredShortcutPiPStopIfNeeded(reason: "PiP启动完成")
         AppDebugLogger.logRuntime("PiP did start")
+        if shouldRenderClockMode { UIView.performWithoutAnimation { applyClockSurface(opening: true) } }
+        checkClockPresentation("start")
+        if let (size, action) = deferredClockSize, !isStoppingPiP, wantsPiPActive {
+            deferredClockSize = nil
+            resizeClockWindow(size, action: action)
+        }
         observePiPVisibilityAfterStart(pictureInPictureController)
         pipCoexistenceExperiment.schedulePostStartUpdateIfRequested(controller: pictureInPictureController, useNativePostStart: usesIOS15NativeContentRefresh) { [weak self, weak pictureInPictureController] in
             guard let self, let pictureInPictureController else { return false }
@@ -5902,6 +6220,8 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
                 && !self.shouldUsePlayerLayerPiPCompatibility && self.currentKeepAlivePolicy == .pipOnly
         }
         maintainPiPControlsHidden(reason: "didStart completed", controller: pictureInPictureController)
+        logPiPControlsTrace("didStart completed")
+        samplePiPControls("didStart")
         AppDebugLogger.log("画中画弹出后，应用窗口数：\(allApplicationWindows().count)")
     }
 
@@ -5935,13 +6255,18 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
 
     func pictureInPictureControllerWillStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         guard pictureInPictureController === pipController else { return }
+        controlsRepair?.cancel()
+        if clockRecovery != .stopping { finishWidgetsOnExit() }
+        logPiPControlsTrace("willStop")
+        pipControlsSampleWorkItem?.cancel()
+        pipControlsSampleWorkItem = nil
         cancelBackingVideoJob()
         visibilityObserver.reset()
         observedStashedOrUnderLock = nil
         isStoppingMaintainedControls = true
         lastMaintainedControlsController = nil
         pipCoexistenceExperiment.cancelPendingTransition()
-        pipCoexistenceExperiment.clearMaintainedControls()
+        // Keep the adapter's hiding policy through the closing animation. didStop restores it.
         logPiPCompetitionProbe("willStop", controller: pictureInPictureController)
         pipExpectedActiveBeforeStop = wantsPiPActive
             && !isStoppingPiP
@@ -5968,10 +6293,9 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         beginPiPTransition(expectedActive: false, reason: "will stop")
         if needsLegacyPiPCompatibility {
             isStoppingPiP = true
-        } else {
+        } else if clockRecovery != .stopping {
             isPiPActiveForUI = false
         }
-        stopDisplayLinks()
         stopClockTimer()
         stopPlayerLayerActivityDisplayLink(reason: "PiP即将停止")
         updateDiagnosticsPiPState()
@@ -5988,6 +6312,9 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
 
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         guard pictureInPictureController === pipController else { return }
+        logPiPControlsTrace("didStop")
+        retireNativeController(reason: "didStop")
+        pipControlsTraceSessionID = nil
         visibilityObserver.reset()
         observedStashedOrUnderLock = nil
         isStoppingMaintainedControls = true
@@ -6010,15 +6337,29 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         detachLegacyCustomViewIfNeeded()
         restorePiPVisualSurfaces()
         isOwnPiPConfirmedActive = false
-        isPiPActiveForUI = false
         isStoppingPiP = false
+        if clockRecovery == .stopping, UIApplication.shared.applicationState != .background,
+           UIApplication.shared.isProtectedDataAvailable, pendingPiPEngineRouteAfterStop == nil,
+           !isClosingPiPFromCustomContentTap, currentPiPSize == ClockSizeDraft.defaultSize {
+            // A permission sheet can interrupt a resize. Never relaunch from background.
+            finishPiPTransition()
+            clockRecovery = .waitingForActive
+            // AVKit needs to release the previous presentation before creating the next one.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [weak self, weak pictureInPictureController] in
+                guard let self, let pictureInPictureController, self.pipController === pictureInPictureController,
+                      self.clockRecovery == .waitingForActive, UIApplication.shared.applicationState == .active else { return }
+                self.resumeCorrectedClock()
+            }
+            return
+        }
+        isPiPActiveForUI = false
         let shouldSuppressStopNotification = !wasExpectedStop
             && KeepAliveNotificationTester.shouldSuppressPiPStoppedNotification(
                 reason: "悬浮窗异常停止",
                 allowWhileLocked: true
             )
         finishPiPTransition()
-        finishPiPRuntimeSession()
+        finishPiPRuntimeSession(interrupted: !wasExpectedStop)
         didRetryLegacyPiPStart = false
         didRecoverStalePiPStop = false
         hasPrimedPlayerLayerPiPStart = false
@@ -6086,6 +6427,8 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
 
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         guard pictureInPictureController === pipController else { return }
+        logPiPControlsTrace("failedToStart")
+        pipControlsTraceSessionID = nil
         logIOS15PiPStartupCheckpoint("failedToStart callback", controller: pictureInPictureController)
         if shouldLogIOS15PiPStartup {
             let systemError = error as NSError
@@ -6103,6 +6446,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             return
         }
         resetPiPStartStateAfterFailure()
+        PiPWidgetPublisher.finishStartup()
         releaseTransientPlayerLayerPiPAudioSession(reason: "PiP启动失败")
         print(error)
     }
@@ -6457,145 +6801,6 @@ private final class PiPHeightEditorViewController: UIViewController {
     private func updateValueLabel() {
         guard !inputField.isFirstResponder else { return }
         updateInputField()
-    }
-}
-
-final class ClockOverlayView: UIView {
-    private let timeLabel = UILabel()
-    private let fpsLabel = UILabel()
-    private let networkLabel = UILabel()
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        setup()
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func update(time: String, fps: String, network: String) {
-        if timeLabel.text != time {
-            timeLabel.text = time
-        }
-        if fpsLabel.text != fps {
-            fpsLabel.text = fps
-        }
-        if networkLabel.text != network {
-            networkLabel.text = network
-        }
-    }
-
-    func configure(height: CGFloat, hidden: Bool, showsFPS: Bool = true) {
-        isHidden = hidden
-        alpha = hidden ? 0 : 1
-        layer.opacity = hidden ? 0 : 1
-        backgroundColor = hidden ? .clear : .white
-        layer.backgroundColor = (hidden ? UIColor.clear : UIColor.white).cgColor
-        isOpaque = !hidden
-        layer.isOpaque = !hidden
-
-        let isCompactHeight = height < 40
-        let shouldShowMetrics = !hidden && height >= 28
-        let timeSize = isCompactHeight
-            ? min(max(height * 0.56, 10), 22)
-            : min(max(height * 0.58, 18), 40)
-        let metricSize = isCompactHeight
-            ? min(max(height * 0.22, 7), 11)
-            : min(max(height * 0.3, 12), 18)
-        timeLabel.font = .monospacedDigitSystemFont(ofSize: timeSize, weight: .black)
-	        fpsLabel.font = .monospacedDigitSystemFont(ofSize: metricSize, weight: .bold)
-	        networkLabel.font = .monospacedDigitSystemFont(ofSize: metricSize, weight: .bold)
-
-        let textColor: UIColor = hidden ? .clear : .black
-	        timeLabel.textColor = textColor
-        fpsLabel.textColor = shouldShowMetrics && showsFPS ? .darkGray : .clear
-        networkLabel.textColor = shouldShowMetrics ? .darkGray : .clear
-        fpsLabel.isHidden = !shouldShowMetrics || !showsFPS
-        networkLabel.isHidden = !shouldShowMetrics
-    }
-
-    private func setup() {
-        backgroundColor = .white
-        layer.backgroundColor = UIColor.white.cgColor
-        isOpaque = true
-        layer.isOpaque = true
-        isUserInteractionEnabled = false
-        clipsToBounds = true
-
-        timeLabel.textAlignment = .center
-        timeLabel.adjustsFontSizeToFitWidth = true
-        timeLabel.minimumScaleFactor = 0.45
-        timeLabel.baselineAdjustment = .alignCenters
-        timeLabel.textColor = .black
-
-        fpsLabel.textAlignment = .left
-        fpsLabel.adjustsFontSizeToFitWidth = true
-        fpsLabel.minimumScaleFactor = 0.55
-        fpsLabel.textColor = .darkGray
-
-        networkLabel.textAlignment = .right
-        networkLabel.adjustsFontSizeToFitWidth = true
-        networkLabel.minimumScaleFactor = 0.45
-        networkLabel.lineBreakMode = .byClipping
-        networkLabel.textColor = .darkGray
-
-        addSubview(timeLabel)
-        addSubview(fpsLabel)
-        addSubview(networkLabel)
-
-        timeLabel.snp.makeConstraints { make in
-            make.leading.trailing.equalToSuperview().inset(2)
-            make.centerY.equalToSuperview()
-            make.height.equalToSuperview().multipliedBy(0.74)
-        }
-        fpsLabel.snp.makeConstraints { make in
-            make.leading.equalToSuperview().inset(8)
-            make.bottom.equalToSuperview().inset(2)
-            make.width.equalToSuperview().multipliedBy(0.34)
-        }
-        networkLabel.snp.makeConstraints { make in
-            make.trailing.equalToSuperview().inset(8)
-            make.bottom.equalToSuperview().inset(2)
-            make.leading.greaterThanOrEqualTo(fpsLabel.snp.trailing).offset(3)
-        }
-    }
-}
-
-private struct NetworkTrafficSample {
-    let timestamp: Date
-    let sentBytes: UInt64
-    let receivedBytes: UInt64
-
-    static func current() -> NetworkTrafficSample? {
-        var interfaces: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&interfaces) == 0, let firstInterface = interfaces else { return nil }
-        defer { freeifaddrs(interfaces) }
-
-        var sentBytes: UInt64 = 0
-        var receivedBytes: UInt64 = 0
-        var pointer: UnsafeMutablePointer<ifaddrs>? = firstInterface
-
-        while let currentPointer = pointer {
-            let interface = currentPointer.pointee
-            let flags = Int32(interface.ifa_flags)
-            let isUp = (flags & IFF_UP) == IFF_UP
-            let isLoopback = (flags & IFF_LOOPBACK) == IFF_LOOPBACK
-
-            if isUp,
-               !isLoopback,
-               let address = interface.ifa_addr,
-               address.pointee.sa_family == UInt8(AF_LINK),
-               let data = interface.ifa_data {
-                let networkData = data.assumingMemoryBound(to: if_data.self).pointee
-                sentBytes += UInt64(networkData.ifi_obytes)
-                receivedBytes += UInt64(networkData.ifi_ibytes)
-            }
-
-            pointer = interface.ifa_next
-        }
-
-        return NetworkTrafficSample(timestamp: Date(), sentBytes: sentBytes, receivedBytes: receivedBytes)
     }
 }
 

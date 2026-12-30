@@ -46,7 +46,7 @@ private final class TabContentFadeAnimator: NSObject, UIViewControllerAnimatedTr
 
 final class MainTabBarController: UITabBarController, UITabBarControllerDelegate {
 
-    private var refreshDisplayLink: CADisplayLink?
+    private(set) var refreshDisplayLink: CADisplayLink?
     private var pendingShortcutRetryWorkItems: [DispatchWorkItem] = []
     private var launchCelebrationController: UIHostingController<GlobalRefresh2LaunchCelebrationView>?
     private var latestChangelogController: LatestChangelogViewController?
@@ -193,7 +193,7 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
         startRefreshDriver()
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(handleEngineRuntimeModeChange),
+            selector: #selector(handleTrialBackgroundChange),
             name: PiPRefreshRequestTrial.didChangeNotification,
             object: nil
         )
@@ -374,6 +374,10 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
         refreshDisplayLink?.invalidate()
         refreshDisplayLink = nil
 
+        if !DemoFrameRatePreference.isHighRefreshEnabled, UIApplication.shared.applicationState != .active {
+            AppDebugLogger.logRuntime("Detection mode: background refresh driver stopped")
+            return
+        }
         if PiPVisibilityRefreshPolicy.pauseExtraBackgroundDriver,
            PiPRefreshRequestTrial.shouldPauseBackgroundDriver(
                eligible: (viewControllers?.first as? ViewController)?.isRefreshRequestTrialEligible == true,
@@ -395,10 +399,10 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
         let displayLink = CADisplayLink(target: self, selector: #selector(stepRefreshDriver))
         configureRefreshDriver(displayLink)
         if UIApplication.shared.applicationState == .active {
-            let request = DemoFrameRatePreference.isHighRefreshEnabled ? "120Hz" : "80Hz (released OFF policy, hardware capped)"
-            AppDebugLogger.logRuntime("Foreground App refresh request: \(request); tab=\(selectedIndex), applies to all foreground tabs; actual display refresh remains system-managed; PiP preferences unchanged")
+            let request = "\(min(DemoFrameRatePreference.targetFrameRate, UIScreen.main.maximumFramesPerSecond))Hz"
+            AppDebugLogger.logRuntime("Foreground App refresh request: \(request); tab=\(selectedIndex), applies to all foreground tabs; actual display refresh remains system-managed; PiP presets retained")
         } else if requestsTrialBackground120 {
-            AppDebugLogger.logRuntime("Refresh trial background driver APPLIED: strict120, range=\(displayLink.preferredFrameRateRange); \(PiPRefreshRequestTrial.summary); system effect unverified")
+            AppDebugLogger.logRuntime("Refresh trial background driver APPLIED: requested=120Hz, range=\(displayLink.preferredFrameRateRange); \(PiPRefreshRequestTrial.summary); system effect unverified")
         } else if usesIOS15NativeContentRefresh {
             AppDebugLogger.logCritical("Native startup background refresh: no preferredFrameRateRange/preferredFramesPerSecond assignment; original VideoCall host content policy: \(PiPRefreshRequestTrial.summary); coexistence is negotiated separately after didStart and requires system verification")
         } else if PiPHiddenReferenceMode.suppressesStrictRefreshRequest {
@@ -428,6 +432,12 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
         } else {
             startRefreshDriver()
         }
+    }
+
+    @objc private func handleTrialBackgroundChange() {
+        // Foreground cadence is independent. Entering the background reads the saved request.
+        guard UIApplication.shared.applicationState == .background else { return }
+        startRefreshDriver()
     }
 
     @objc private func handleEngineRuntimeModeChange() {
@@ -540,7 +550,8 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
 
     @discardableResult
     private func performPendingShortcutAction(reason: String) -> Bool {
-        guard PiPShortcutActionCenter.hasPendingAction else { return false }
+        let control = SelfControlRequest.pending
+        guard control != nil || PiPShortcutActionCenter.hasPendingAction else { return false }
         AppDebugLogger.log("Route shortcut action to PiP page, reason=\(reason)")
 
         dismissVisibleTransientOverlays()
@@ -560,10 +571,19 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
             AppDebugLogger.log("Delay shortcut action: PiP page not visible yet, reason=\(reason)")
             return false
         }
+        if let control {
+            guard UIApplication.shared.applicationState == .active,
+                  pipController.applyControlRequest(control) else { return false }
+            SelfControlRequest.markApplied()
+            return true
+        }
         return pipController.performPendingShortcutActionIfNeeded(reason: reason)
     }
 
     @objc private func stepRefreshDriver() {
+        guard let refreshDisplayLink else { return }
+        FrameStutterMonitor.handleStep(refreshDisplayLink)
+        floatingWindowController?.observeRefreshDriver(refreshDisplayLink)
     }
 
     private var usesIOS15NativeContentRefresh: Bool {
@@ -581,6 +601,7 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
             DemoFrameRatePreference.configureForegroundRequest(displayLink)
             return
         }
+        guard DemoFrameRatePreference.isHighRefreshEnabled else { return }
         if requestsTrialBackground120 {
             let target = Float(min(120, UIScreen.main.maximumFramesPerSecond))
             displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: target, maximum: target, preferred: target)

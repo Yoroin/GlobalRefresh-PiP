@@ -22,6 +22,7 @@ enum DiagnosticsLogExporter {
     static func exportText() -> String {
         [
             AppDebugLogger.exportText(newestFirst: true),
+            "Self-sign: widgetEmbedded=\(SelfSignedPolicy.widgetInstalled), \(PiPRefreshRequestTrial.summary)",
             LightweightRuntimeDiagnostics.exportText(newestFirst: true),
             PowerUsageLogger.exportText(),
             KeepAliveLogger.exportText(newestFirst: true),
@@ -66,18 +67,35 @@ struct AppUpdateInfo {
     let releaseURL: URL
     let releaseNotes: [String]
     let cloudDriveURL: URL
-    let githubReleasesURL: URL
+    var package: AppUpdateChecker.Package = AppUpdateChecker.installedPackage
 
     var latestVersion: String { build.map { "\(version) (\($0))" } ?? version }
+
+    var downloadHint: String {
+        if package != AppUpdateChecker.installedPackage {
+            return package == .widget
+                ? L10n.text("本次仅提供组件版，自签要求较高。", "Only the widget edition is available. Extra signing setup is required.")
+                : L10n.text("本次仅提供普通版，不含小组件和实时活动。", "Only the standard edition is available, without widgets or Live Activities.")
+        }
+        if package == .widget {
+            return L10n.text("GitHub 选「组件版」，夸克选「组件版（自签要求较高）」。", "Choose 组件版 on GitHub or 组件版（自签要求较高） on Quark Drive.")
+        }
+        return L10n.text("请选择以 _普通版.ipa 结尾的安装包。", "Choose the file ending in _普通版.ipa.")
+    }
 }
 
 enum AppUpdateChecker {
     private struct Release: Decodable {
-        struct Asset: Decodable { let name: String; let state: String? }
+        struct Asset: Decodable {
+            let name: String
+            let label: String?
+            let state: String?
+        }
         let tagName: String
         let body: String?
         let htmlURL: URL
         let isDraft: Bool
+        let prerelease: Bool
         let assets: [Asset]?
 
         enum CodingKeys: String, CodingKey {
@@ -85,6 +103,7 @@ enum AppUpdateChecker {
             case body
             case htmlURL = "html_url"
             case isDraft = "draft"
+            case prerelease
             case assets
         }
     }
@@ -94,10 +113,34 @@ enum AppUpdateChecker {
         string: "https://api.github.com/repos/\(updateRepository)/releases/latest"
     )!
     private static let allReleasesAPI = URL(
-        string: "https://api.github.com/repos/\(updateRepository)/releases?per_page=30"
+        string: "https://api.github.com/repos/\(updateRepository)/releases?per_page=100"
     )!
-    private static let cloudDriveURL = URL(string: "https://1811629626.share.123pan.cn/123pan/KDFRVv-UEPfh")!
-    private static let githubReleasesURL = URL(string: "https://github.com/\(updateRepository)/releases")!
+    private static let cloudDriveURL = URL(string: "https://pan.quark.cn/s/566f43fc44bb")!
+    enum Package: String, CaseIterable {
+        case standard = "_普通版.ipa"
+        case widget = "_组件版.ipa"
+    }
+
+    // A stripped extension must not change the package suggested to the user.
+    #if SELF_ISLAND
+    static let installedPackage = Package.widget
+    #else
+    static let installedPackage = Package.standard
+    #endif
+    static let skippedVersionKey = "globalRefresh.updateCheck.skippedVersion"
+
+    static func migrateSkippedVersion(in defaults: UserDefaults) {
+        let legacy = skippedVersionKey + ".widgets"
+        guard let skipped = defaults.string(forKey: legacy) else { return }
+        if defaults.string(forKey: skippedVersionKey) == nil {
+            defaults.set(skipped, forKey: skippedVersionKey)
+        }
+        defaults.removeObject(forKey: legacy)
+    }
+
+    static func endpoint(includePrereleases: Bool) -> URL {
+        includePrereleases ? allReleasesAPI : latestReleaseAPI
+    }
     private static let updateSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
@@ -111,7 +154,7 @@ enum AppUpdateChecker {
         includePrereleases: Bool = false,
         completion: @escaping (Result<AppUpdateInfo?, Error>) -> Void
     ) -> URLSessionDataTask? {
-        let endpoint = includePrereleases ? allReleasesAPI : latestReleaseAPI
+        let endpoint = endpoint(includePrereleases: includePrereleases)
         guard var endpointComponents = URLComponents(url: endpoint, resolvingAgainstBaseURL: false),
               let requestURL = {
                   endpointComponents.queryItems = (endpointComponents.queryItems ?? []) + [
@@ -140,40 +183,11 @@ enum AppUpdateChecker {
                 result = .failure(UpdateCheckError.httpStatus(httpResponse.statusCode))
             } else if let data {
                 do {
-                    let release: Release
-                    if includePrereleases {
-                        let releases = try JSONDecoder().decode([Release].self, from: data)
-                            .filter { !$0.isDraft }
-                        guard let newestRelease = releases.max(by: {
-                            isNewer(normalizedVersion($1.tagName), than: normalizedVersion($0.tagName))
-                        }) else {
-                            throw UpdateCheckError.invalidResponse
-                        }
-                        release = newestRelease
-                    } else {
-                        release = try JSONDecoder().decode(Release.self, from: data)
-                    }
-
-                    let remoteVersion = normalizedVersion(release.tagName)
-                    let localVersion = normalizedVersion(
-                        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
-                    )
-                    let remoteBuild = publishedBuild(for: remoteVersion, assetNames: (release.assets ?? [])
-                        .filter { $0.state == nil || $0.state == "uploaded" }.map(\.name))
-                    let localBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
-                    let update: AppUpdateInfo? = offersUpdate(version: remoteVersion, build: remoteBuild,
-                                                             localVersion: localVersion, localBuild: localBuild)
-                        ? AppUpdateInfo(
-                            version: remoteVersion,
-                            build: remoteBuild,
-                            notes: release.body ?? "",
-                            releaseURL: release.htmlURL,
-                            releaseNotes: releaseNotes(from: release.body ?? ""),
-                            cloudDriveURL: cloudDriveURL,
-                            githubReleasesURL: githubReleasesURL
-                        )
-                        : nil
-                    result = .success(update)
+                    result = .success(try availableUpdate(
+                        from: data, includePrereleases: includePrereleases,
+                        localVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0",
+                        localBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+                    ))
                 } catch {
                     result = .failure(error)
                 }
@@ -189,17 +203,63 @@ enum AppUpdateChecker {
         return task
     }
 
-    static func publishedBuild(for version: String, assetNames: [String]) -> Int? {
+    static func availableUpdate(from data: Data, includePrereleases: Bool,
+                                localVersion: String, localBuild: String?) throws -> AppUpdateInfo? {
+        let decoder = JSONDecoder()
+        let releases = try includePrereleases
+            ? decoder.decode([Release].self, from: data)
+            : [decoder.decode(Release.self, from: data)]
+        var newest: AppUpdateInfo?
+        for release in releases where !release.isDraft {
+            let tag = release.tagName
+            let version = normalizedVersion(tag)
+            guard includePrereleases || (!release.prerelease && releaseStage(parsedVersion(version).suffix).rank >= 4) else { continue }
+            guard version.range(of: #"^[0-9]+(?:\.[0-9]+)+(?:[-._]?(?:alpha|beta|a|b|rc|hotfix|fix)[0-9]*)?$"#,
+                                options: [.regularExpression, .caseInsensitive]) != nil,
+                  release.htmlURL.absoluteString == "https://github.com/\(updateRepository)/releases/tag/\(tag)",
+                  let build = publishedBuild(for: version, assetNames: (release.assets ?? []).compactMap(uploadedName)),
+                  offersUpdate(version: version, build: build.number, localVersion: localVersion, localBuild: localBuild)
+            else { continue }
+            if let current = newest, !offersUpdate(version: version, build: build.number,
+                localVersion: current.version, localBuild: current.build.map(String.init)) { continue }
+            let body = release.body ?? ""
+            newest = AppUpdateInfo(version: version, build: build.number, notes: body, releaseURL: release.htmlURL,
+                                   releaseNotes: releaseNotes(from: body), cloudDriveURL: cloudDriveURL,
+                                   package: build.package)
+        }
+        return newest
+    }
+
+    private static func uploadedName(_ asset: Release.Asset) -> String? {
+        guard asset.state == "uploaded" else { return nil }
+        for package in Package.allCases {
+            if asset.name.hasSuffix(package.rawValue) { return asset.name }
+            let transport = package == .widget ? "_widgets.ipa" : "_standard.ipa"
+            if asset.name.hasSuffix(transport),
+               asset.label == String(asset.name.dropLast(transport.count)) + package.rawValue {
+                return asset.label
+            }
+        }
+        return nil
+    }
+
+    static func publishedBuild(for version: String, assetNames: [String]) -> (number: Int, package: Package)? {
         let prefix = "globalrefresh_\(normalizedVersion(version).lowercased())_"
-        let suffix = "_unsigned.ipa"
-        return assetNames.compactMap { name -> Int? in
+        var latest: (number: Int, package: Package)?
+        for name in assetNames {
             let lower = name.lowercased()
-            guard lower.hasPrefix(prefix), lower.hasSuffix(suffix),
-                  lower.count == prefix.count + 10 + suffix.count else { return nil }
-            let digits = lower.dropFirst(prefix.count).dropLast(suffix.count)
-            guard digits.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
-            return Int(digits)
-        }.max()
+            guard lower.hasPrefix(prefix),
+                  let package = Package(rawValue: String(lower.dropFirst(prefix.count + 10))) else { continue }
+            let digits = lower.dropFirst(prefix.count).prefix(10)
+            guard digits.utf8.allSatisfy({ (48...57).contains($0) }), let number = Int(digits) else { continue }
+            // Pick the shared build first. Edition is only a download hint for that build.
+            if let current = latest {
+                if number < current.number { continue }
+                if number == current.number && package != installedPackage { continue }
+            }
+            latest = (number, package)
+        }
+        return latest
     }
 
     static func offersUpdate(version: String, build: Int?, localVersion: String, localBuild: String?) -> Bool {
@@ -281,6 +341,8 @@ enum AppUpdateChecker {
         value.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
     }
 
+    static let widgetNotesHeading = "需要安装组件版（较为繁琐）"
+
     private static func releaseNotes(from body: String) -> [String] {
         let lines = body.components(separatedBy: .newlines)
         var isReadingUpdateSection = false
@@ -294,6 +356,11 @@ enum AppUpdateChecker {
                 continue
             }
             guard isReadingUpdateSection else { continue }
+            if line.hasPrefix("<details") { break }
+            if line == "**\(widgetNotesHeading)**" {
+                notes.append(widgetNotesHeading)
+                continue
+            }
             guard line.hasPrefix("- ") || line.hasPrefix("* ") else { continue }
             let note = String(line.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines)
             if !note.isEmpty { notes.append(note) }
@@ -321,7 +388,7 @@ enum AppUpdateChecker {
 
 final class VersionViewController: UIViewController {
     private static let betaUpdateChannelKey = "globalRefresh.updateChannel.includePrereleases"
-    private static let skippedUpdateVersionKey = "globalRefresh.updateCheck.skippedVersion"
+    private static let skippedUpdateVersionKey = AppUpdateChecker.skippedVersionKey
 
     private var hostingController: UIHostingController<VersionPageView>?
     private var isDebugModeEnabled = AppDebugLogger.isDebugModeEnabled
@@ -333,7 +400,6 @@ final class VersionViewController: UIViewController {
     private var hasCompletedUpdateCheck = false
     private var hasUpdateCheckFailed = false
     private var availableUpdate: AppUpdateInfo?
-    private var isExportingDiagnostics = false
     private var isBetaUpdateChannelEnabled = UserDefaults.standard.bool(forKey: betaUpdateChannelKey)
     private var keepAlivePolicy: KeepAlivePolicy {
         get { KeepAlivePolicy.current }
@@ -342,6 +408,7 @@ final class VersionViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        AppUpdateChecker.migrateSkippedVersion(in: .standard)
         DiagnosticsRuntimeState.updateCurrentPage("版本")
         setupSwiftUI()
         NotificationCenter.default.addObserver(
@@ -375,19 +442,12 @@ final class VersionViewController: UIViewController {
                 set: { [weak self] newValue in self?.setDebugPanelVisible(newValue) }
             ),
             keepAlivePolicy: keepAlivePolicy,
-            isDebugDiagnosticsEnabled: DebugDiagnosticsMonitor.isEnabled,
             debugPanelResetToken: debugPanelResetToken,
             onShowChangelog: { [weak self] in
                 self?.presentChangelog()
             },
             onShowFAQ: { [weak self] in
                 self?.presentFAQ()
-            },
-            onCopyDiagnosticsLog: { [weak self] in
-                self?.copyDiagnosticsLog()
-            },
-            onShareDiagnosticsLog: { [weak self] in
-                self?.requestDiagnosticsShare()
             },
             onRequestCacheCleanup: { [weak self] in
                 self?.requestCacheCleanup()
@@ -449,19 +509,12 @@ final class VersionViewController: UIViewController {
                 set: { [weak self] newValue in self?.setDebugPanelVisible(newValue) }
             ),
             keepAlivePolicy: keepAlivePolicy,
-            isDebugDiagnosticsEnabled: DebugDiagnosticsMonitor.isEnabled,
             debugPanelResetToken: debugPanelResetToken,
             onShowChangelog: { [weak self] in
                 self?.presentChangelog()
             },
             onShowFAQ: { [weak self] in
                 self?.presentFAQ()
-            },
-            onCopyDiagnosticsLog: { [weak self] in
-                self?.copyDiagnosticsLog()
-            },
-            onShareDiagnosticsLog: { [weak self] in
-                self?.requestDiagnosticsShare()
             },
             onRequestCacheCleanup: { [weak self] in
                 self?.requestCacheCleanup()
@@ -526,103 +579,6 @@ final class VersionViewController: UIViewController {
         updateSwiftUI()
         DiagnosticsRuntimeState.recordUserAction(isEnabled ? "开启Beta版本更新检测" : "关闭Beta版本更新检测")
         checkForUpdates(presentResult: false)
-    }
-
-    private var diagnosticsDetailNotice: String {
-        L10n.text(
-            "调试模式未开启，本次只能导出已有的轻量记录。需要更完整的日志，请在复现问题前开启调试模式；之前的详细日志不会补录。",
-            "Debug Mode is off. This export includes only the available lightweight records. Before reproducing the issue, turn on Debug Mode to capture more detail. Earlier details cannot be recovered."
-        )
-    }
-
-    private func copyDiagnosticsLog() {
-        DiagnosticsRuntimeState.recordUserAction("复制诊断日志")
-        let text = DiagnosticsLogExporter.exportText()
-        UIPasteboard.general.string = text
-        let shareAdvice = L10n.text("最新事件排在前面。聊天粘贴可能截断长日志，建议分享TXT文件；发送前请检查个人信息。", "Newest events appear first. Chat apps may truncate pasted logs; share the TXT file instead. Check for personal information before sending.")
-        let alert = UIAlertController(
-            title: L10n.text("诊断日志已复制", "Diagnostics Copied"),
-            message: isDebugModeEnabled ? shareAdvice : diagnosticsDetailNotice + "\n\n" + shareAdvice,
-            preferredStyle: .alert
-        )
-        alert.addAction(UIAlertAction(title: L10n.text("分享TXT", "Share TXT"), style: .default) { [weak self] _ in
-            self?.shareDiagnosticsLog(text)
-        })
-        alert.addAction(UIAlertAction(title: L10n.ok, style: .default))
-        present(alert, animated: true)
-    }
-
-    private func requestDiagnosticsShare() {
-        guard !isExportingDiagnostics else { return }
-        DiagnosticsRuntimeState.recordUserAction("快捷分享完整诊断日志")
-        if isDebugModeEnabled {
-            shareDiagnosticsLog(DiagnosticsLogExporter.exportText())
-            return
-        }
-        let alert = UIAlertController(
-            title: L10n.text("分享诊断日志", "Share Diagnostics"),
-            message: diagnosticsDetailNotice,
-            preferredStyle: .alert
-        )
-        alert.addAction(UIAlertAction(title: L10n.cancel, style: .cancel))
-        alert.addAction(UIAlertAction(title: L10n.text("继续分享", "Continue Sharing"), style: .default) { [weak self] _ in
-            self?.shareDiagnosticsLog(DiagnosticsLogExporter.exportText())
-        })
-        present(alert, animated: true)
-    }
-
-    private func shareDiagnosticsLog(_ text: String) {
-        guard !isExportingDiagnostics else { return }
-        isExportingDiagnostics = true
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let result = Result { try DiagnosticsLogExporter.writeTextFile(text) }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else {
-                    if case .success(let url) = result {
-                        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
-                    }
-                    return
-                }
-                let showResult = { [weak self] in
-                    guard let self, self.viewIfLoaded?.window != nil,
-                          self.presentedViewController == nil else {
-                        self?.isExportingDiagnostics = false
-                        if case .success(let url) = result {
-                            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
-                        }
-                        return
-                    }
-                    switch result {
-                    case .success(let url):
-                        let activity = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-                        activity.popoverPresentationController?.sourceView = self.view
-                        activity.popoverPresentationController?.sourceRect = CGRect(
-                            x: self.view.bounds.midX, y: self.view.bounds.midY, width: 1, height: 1
-                        )
-                        activity.popoverPresentationController?.permittedArrowDirections = []
-                        activity.completionWithItemsHandler = { [weak self] _, _, _, _ in
-                            self?.isExportingDiagnostics = false
-                            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
-                        }
-                        self.present(activity, animated: true)
-                    case .failure(let error):
-                        self.isExportingDiagnostics = false
-                        let alert = UIAlertController(
-                            title: L10n.text("日志导出失败", "Log Export Failed"),
-                            message: error.localizedDescription,
-                            preferredStyle: .alert
-                        )
-                        alert.addAction(UIAlertAction(title: L10n.ok, style: .default))
-                        self.present(alert, animated: true)
-                    }
-                }
-                if let presented = self.presentedViewController {
-                    presented.dismiss(animated: true, completion: showResult)
-                } else {
-                    showResult()
-                }
-            }
-        }
     }
 
     private func requestCacheCleanup() {
@@ -776,29 +732,16 @@ final class VersionViewController: UIViewController {
 
     private func setDebugMode(_ isEnabled: Bool) {
         isDebugModeEnabled = isEnabled
+        if !isEnabled { AppDebugLogger.flush(force: true) }
         AppDebugLogger.isDebugModeEnabled = isEnabled
+        DebugDiagnosticsMonitor.setEnabled(isEnabled)
         if isEnabled {
-            DiagnosticsRuntimeState.startAppStateTracking()
-            DiagnosticsRuntimeState.refreshAppState()
             DiagnosticsRuntimeState.updateCurrentPage("版本")
-            AppDebugLogger.resetLogs()
-            KeepAliveLogger.resetLogs()
-            MetricKitLogger.shared.resetLogs()
-            PowerUsageLogger.startFreshStatistics()
             MetricKitLogger.shared.start()
-            DebugDiagnosticsMonitor.setEnabled(true)
-            ProcessTerminationDiagnostics.prepareForLaunch()
-            AppDebugLogger.log("Debug mode enabled, diagnostics monitors enabled")
-            AppDebugLogger.log(PerformanceDiagnosticsLogger.currentSnapshotText())
         } else {
             MetricKitLogger.shared.stop()
-            DebugDiagnosticsMonitor.setEnabled(false)
-            AppDebugLogger.resetLogs()
-            KeepAliveLogger.resetLogs()
-            MetricKitLogger.shared.resetLogs()
-            PowerUsageLogger.resetStatistics()
         }
-        AppDebugLogger.logRuntime(isEnabled ? "调试模式已开启；轻量关键日志保留" : "调试模式已关闭；继续保存轻量关键日志，不启用详细性能采样")
+        AppDebugLogger.logRuntime("Detailed logging=\(isEnabled); shared runtime samples preserved")
         updateSwiftUI()
     }
 
@@ -831,10 +774,27 @@ final class VersionViewController: UIViewController {
     }
 }
 
+private func addChangelogHeading(_ title: String, to stack: UIStackView) {
+    if let previous = stack.arrangedSubviews.last {
+        stack.setCustomSpacing(24, after: previous)
+    }
+    let heading = UILabel()
+    heading.text = title
+    heading.font = .systemFont(ofSize: 16, weight: .bold)
+    heading.textColor = .label
+    heading.numberOfLines = 0
+    heading.accessibilityTraits.insert(.header)
+    heading.setContentCompressionResistancePriority(.required, for: .vertical)
+    stack.addArrangedSubview(heading)
+    stack.setCustomSpacing(7, after: heading)
+}
+
 struct AppChangelogSection {
     let version: String
     let items: [String]
+    var headings: [Int: String] = [:]
     var starredItemCount = 0
+    var showsUpgradePreview = false
 
     var displayItems: [String] {
         items.enumerated().map { index, item in
@@ -844,7 +804,35 @@ struct AppChangelogSection {
 }
 
 enum AppChangelogCatalog {
+    static func versionTitle(_ version: String) -> String {
+        #if SELF_ISLAND
+        return version + L10n.text("组件版", " Widget Edition")
+        #else
+        return version
+        #endif
+    }
+
     static var latest: AppChangelogSection {
+        let commonItems = [
+            L10n.text("首页新增「刷新策略」，支持在 1.1.0fix 和 1.1.2 两套预设之间切换。两套预设均支持悬浮窗共存，并保留了对无法熄屏问题的修复。", "Use Refresh Strategy on the Home tab to switch between the 1.1.0fix and 1.1.2 presets. Both support PiP coexistence and retain the fix for the screen not turning off."),
+            L10n.text("重构首页修改悬浮窗样式，可自定义时间、秒数、毫秒及上下行网速的显示。", "Redesigned the floating window style editor on the Home tab. Choose whether to show the time, seconds, milliseconds, and upload and download speeds."),
+            L10n.text("新增「历史运行记录」，支持查看最近 100 次悬浮窗运行记录及手动清空。", "View the last 100 sessions in Run History or clear them manually."),
+            L10n.text("检测到更新时，下载入口由 123 云盘更换为夸克网盘。", "The update download link now opens Quark Drive instead of 123 Cloud Drive."),
+            L10n.text("优化启动逻辑，支持记忆 0.1 pt 高度并直接启动。", "The floating window now remembers the 0.1 pt height and can start directly at that size.")
+        ]
+        let widgetHeading = L10n.text("需要安装组件版（较为繁琐）", "Requires the widget edition (extra setup)")
+        let widgetItems = [
+            L10n.text("新增桌面、锁屏及控制中心小组件，支持查看悬浮窗运行状态和运行时长（自签时需保留插件 App 和跳转选项）。", "Added Home Screen and Lock Screen widgets and Control Center controls. Check the window’s status and runtime. Keep app extensions and URL schemes when signing."),
+            L10n.text("新增灵动岛及锁屏实时活动，支持独立于悬浮窗开启和关闭。", "Start and stop Dynamic Island and Lock Screen Live Activities independently of the floating window.")
+        ]
+        return AppChangelogSection(
+            version: versionTitle("1.1.3") + L10n.text("（26.12.31）", " (2026.12.31)"),
+            items: commonItems + widgetItems,
+            headings: [commonItems.count: widgetHeading]
+        )
+    }
+
+    static var version112: AppChangelogSection {
         AppChangelogSection(
             version: L10n.text("1.1.2（26.11.20）", "1.1.2 (2026.11.20)"),
             items: [
@@ -858,7 +846,8 @@ enum AppChangelogCatalog {
                 L10n.text("支持导出和分享诊断日志；减少日志重复写盘，覆盖更新后保留已有退出记录和系统诊断", "Export and share diagnostics. Reduced repeated writes and preserved exit records and system diagnostics across upgrades."),
                 L10n.text("优化快捷指令链接识别，保留原有入口；修复切换更新渠道时可能显示旧结果的问题，支持检测同版本的新构建", "Improved shortcut link validation without removing existing entry points. Fixed stale results when switching update channels and added detection of newer builds of the same version.")
             ],
-            starredItemCount: 2
+            starredItemCount: 2,
+            showsUpgradePreview: true
         )
     }
 
@@ -1096,7 +1085,8 @@ final class LatestChangelogViewController: UIViewController {
         card.addSubview(glassView)
 
         let titleLabel = UILabel()
-        let showsUpgradePreview = PiPHiddenReferenceMode.supportsSystemMajorVersion(ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
+        let showsUpgradePreview = AppChangelogCatalog.latest.showsUpgradePreview
+            && PiPHiddenReferenceMode.supportsSystemMajorVersion(ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
         titleLabel.text = showsUpgradePreview
             ? L10n.text("默认悬浮窗方案升级", "A New PiP Experience")
             : L10n.text("本次更新", "What's New")
@@ -1109,6 +1099,8 @@ final class LatestChangelogViewController: UIViewController {
         versionLabel.font = .systemFont(ofSize: showsUpgradePreview ? 14 : 16, weight: .semibold)
         versionLabel.textColor = .systemBlue
         versionLabel.numberOfLines = 1
+        versionLabel.adjustsFontSizeToFitWidth = true
+        versionLabel.minimumScaleFactor = 0.72
 
         let titleRow = UIStackView(arrangedSubviews: [titleLabel])
         titleRow.alignment = .center
@@ -1167,12 +1159,18 @@ final class LatestChangelogViewController: UIViewController {
                 items.addArrangedSubview(row)
             }
         } else {
-            for item in AppChangelogCatalog.latest.displayItems {
+            let latest = AppChangelogCatalog.latest
+            for (index, item) in latest.displayItems.enumerated() {
+                if let title = latest.headings[index] {
+                    addChangelogHeading(title, to: items)
+                }
                 let label = UILabel()
                 label.text = item
                 label.font = .systemFont(ofSize: 15, weight: .semibold)
                 label.textColor = .secondaryLabel
                 label.numberOfLines = 0
+                label.lineBreakMode = .byWordWrapping
+                label.setContentCompressionResistancePriority(.required, for: .vertical)
                 items.addArrangedSubview(label)
             }
         }
@@ -1210,19 +1208,18 @@ final class LatestChangelogViewController: UIViewController {
 
         [card, glassView, header, scrollView, items, buttons].forEach { $0.translatesAutoresizingMaskIntoConstraints = false }
         let safe = view.safeAreaLayoutGuide
+        let contentHeight: NSLayoutConstraint
         if showsUpgradePreview {
             upgradeItems = items
             upgradeScrollView = scrollView
-            // Fit the contents unless the safe-area cap requires a scrolling viewport.
-            let contentHeight = scrollView.heightAnchor.constraint(equalToConstant: 310)
-            contentHeight.priority = .defaultHigh
-            contentHeight.isActive = true
+            contentHeight = scrollView.heightAnchor.constraint(equalToConstant: 310)
             upgradeScrollHeight = contentHeight
         } else {
-            let preferredHeight = card.heightAnchor.constraint(equalToConstant: 540)
-            preferredHeight.priority = .defaultHigh
-            preferredHeight.isActive = true
+            // Let the wrapped labels set the viewport height up to the safe-area cap.
+            contentHeight = scrollView.heightAnchor.constraint(equalTo: items.heightAnchor)
         }
+        contentHeight.priority = .defaultHigh
+        contentHeight.isActive = true
         let preferredWidth = card.widthAnchor.constraint(equalTo: safe.widthAnchor, constant: -44)
         preferredWidth.priority = .defaultHigh
         NSLayoutConstraint.activate([
@@ -1283,6 +1280,7 @@ final class ChangelogViewController: UIViewController {
 
         let stackView = UIStackView(arrangedSubviews: [
             makeSection(section: AppChangelogCatalog.latest),
+            makeSection(section: AppChangelogCatalog.version112),
             makeSection(section: AppChangelogCatalog.version111),
             makeSection(section: AppChangelogCatalog.version110Fix),
             makeSection(section: AppChangelogCatalog.version110),
@@ -1410,26 +1408,33 @@ final class ChangelogViewController: UIViewController {
     }
 
     private func makeSection(section: AppChangelogSection) -> UIView {
-        makeSection(version: section.version, items: section.displayItems)
+        makeSection(version: section.version, items: section.displayItems, headings: section.headings)
     }
 
-    private func makeSection(version: String, items: [String]) -> UIView {
+    private func makeSection(version: String, items: [String], headings: [Int: String] = [:]) -> UIView {
         let versionLabel = UILabel()
         versionLabel.text = version
         versionLabel.font = .systemFont(ofSize: 22, weight: .black)
         versionLabel.textColor = .label
         versionLabel.textAlignment = .left
+        versionLabel.adjustsFontSizeToFitWidth = true
+        versionLabel.minimumScaleFactor = 0.68
 
         let itemStack = UIStackView()
         itemStack.axis = .vertical
         itemStack.spacing = 8
 
-        for item in items {
+        for (index, item) in items.enumerated() {
+            if let title = headings[index] {
+                addChangelogHeading(title, to: itemStack)
+            }
             let label = UILabel()
             label.font = .systemFont(ofSize: 16, weight: .semibold)
             label.attributedText = PiPRouteDescriptions.attributedCompatibilityText(item, font: label.font)
             label.textColor = .secondaryLabel
             label.numberOfLines = 0
+            label.lineBreakMode = .byWordWrapping
+            label.setContentCompressionResistancePriority(.required, for: .vertical)
             itemStack.addArrangedSubview(label)
         }
 
@@ -1443,6 +1448,14 @@ final class ChangelogViewController: UIViewController {
 private final class UpdateAvailableViewController: UIViewController {
     private let update: AppUpdateInfo
     private let onSkipUpdate: (AppUpdateInfo) -> Void
+    private var buttonRows: [UIStackView] = []
+
+    override func viewWillLayoutSubviews() {
+        super.viewWillLayoutSubviews()
+        let safeHeight = view.bounds.inset(by: view.safeAreaInsets).height
+        let axis: NSLayoutConstraint.Axis = safeHeight < 470 ? .horizontal : .vertical
+        for row in buttonRows where row.axis != axis { row.axis = axis }
+    }
 
     init(update: AppUpdateInfo, onSkipUpdate: @escaping (AppUpdateInfo) -> Void) {
         self.update = update
@@ -1480,6 +1493,8 @@ private final class UpdateAvailableViewController: UIViewController {
         titleLabel.text = L10n.text("检测到新版本", "New Version Available")
         titleLabel.font = updateVersionFont(size: 24, weight: .black)
         titleLabel.textColor = .label
+        titleLabel.adjustsFontSizeToFitWidth = true
+        titleLabel.minimumScaleFactor = 0.72
 
         let versionLabel = UILabel()
         versionLabel.text = update.latestVersion
@@ -1488,8 +1503,17 @@ private final class UpdateAvailableViewController: UIViewController {
             weight: .bold
         )
         versionLabel.textColor = .systemBlue
+        versionLabel.adjustsFontSizeToFitWidth = true
+        versionLabel.minimumScaleFactor = 0.72
 
-        let header = UIStackView(arrangedSubviews: [titleLabel, versionLabel])
+        let downloadHint = UILabel()
+        downloadHint.text = update.downloadHint
+        downloadHint.font = .systemFont(ofSize: 13, weight: .medium)
+        downloadHint.textColor = .secondaryLabel
+        downloadHint.numberOfLines = 0
+        downloadHint.setContentCompressionResistancePriority(.required, for: .vertical)
+
+        let header = UIStackView(arrangedSubviews: [titleLabel, versionLabel, downloadHint])
         header.axis = .vertical
         header.spacing = 5
         card.addSubview(header)
@@ -1499,10 +1523,17 @@ private final class UpdateAvailableViewController: UIViewController {
         items.spacing = 12
         for note in update.releaseNotes {
             let label = UILabel()
-            label.text = "• \(note)"
-            label.font = .systemFont(ofSize: 15, weight: .semibold)
-            label.textColor = .secondaryLabel
+            let isHeading = note == AppUpdateChecker.widgetNotesHeading
+            if isHeading, let previous = items.arrangedSubviews.last {
+                items.setCustomSpacing(20, after: previous)
+            }
+            label.text = isHeading ? note : "• \(note)"
+            label.font = .systemFont(ofSize: 15, weight: isHeading ? .bold : .semibold)
+            label.textColor = isHeading ? .label : .secondaryLabel
+            if isHeading { label.accessibilityTraits.insert(.header) }
             label.numberOfLines = 0
+            label.lineBreakMode = .byWordWrapping
+            label.setContentCompressionResistancePriority(.required, for: .vertical)
             items.addArrangedSubview(label)
         }
 
@@ -1512,7 +1543,7 @@ private final class UpdateAvailableViewController: UIViewController {
         scrollView.addSubview(items)
         card.addSubview(scrollView)
 
-        let cloudButton = makeLinkButton(title: L10n.text("123云盘", "123 Cloud"))
+        let cloudButton = makeLinkButton(title: L10n.text("夸克网盘", "Quark Drive"))
         cloudButton.addTarget(self, action: #selector(openCloudDrive), for: .touchUpInside)
         let githubButton = makeLinkButton(title: "GitHub")
         githubButton.addTarget(self, action: #selector(openGitHub), for: .touchUpInside)
@@ -1522,9 +1553,12 @@ private final class UpdateAvailableViewController: UIViewController {
         laterButton.addTarget(self, action: #selector(dismissTapped), for: .touchUpInside)
 
         let links = UIStackView(arrangedSubviews: [cloudButton, githubButton])
-        links.axis = .vertical
         links.spacing = 8
-        let buttons = UIStackView(arrangedSubviews: [links, skipButton, laterButton])
+        let choices = UIStackView(arrangedSubviews: [skipButton, laterButton])
+        choices.spacing = 6
+        buttonRows = [links, choices]
+        for row in buttonRows { row.distribution = .fillEqually }
+        let buttons = UIStackView(arrangedSubviews: buttonRows)
         buttons.axis = .vertical
         buttons.spacing = 6
         card.addSubview(buttons)
@@ -1534,12 +1568,18 @@ private final class UpdateAvailableViewController: UIViewController {
         }
 
         let safe = view.safeAreaLayoutGuide
-        let cardHeightMultiplier: CGFloat = UIScreen.main.bounds.height < 700 ? 0.68 : 0.58
+        let cardHeightMultiplier: CGFloat = UIScreen.main.bounds.height < 700 ? 0.76 : 0.62
+        // The suffix stays visible even when the window rotates or resizes.
+        let preferredHeight = card.heightAnchor.constraint(equalTo: safe.heightAnchor, multiplier: cardHeightMultiplier)
+        preferredHeight.priority = .defaultLow
+        let visibleNotes = scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 124)
+        visibleNotes.priority = UILayoutPriority(749)
         NSLayoutConstraint.activate([
             card.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 22),
             card.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -22),
             card.centerYAnchor.constraint(equalTo: safe.centerYAnchor),
-            card.heightAnchor.constraint(equalTo: safe.heightAnchor, multiplier: cardHeightMultiplier),
+            card.heightAnchor.constraint(lessThanOrEqualTo: safe.heightAnchor, constant: -16),
+            preferredHeight, visibleNotes,
             glassView.leadingAnchor.constraint(equalTo: card.leadingAnchor),
             glassView.trailingAnchor.constraint(equalTo: card.trailingAnchor),
             glassView.topAnchor.constraint(equalTo: card.topAnchor),
@@ -1599,7 +1639,7 @@ private final class UpdateAvailableViewController: UIViewController {
     }
 
     @objc private func openGitHub() {
-        UIApplication.shared.open(update.githubReleasesURL)
+        UIApplication.shared.open(update.releaseURL)
     }
 
     @objc private func skipTapped() {
@@ -1749,7 +1789,7 @@ private final class FAQViewController: UIViewController {
             ),
             makeQuestion(
                 question: L10n.text("4. 帧率演示页面是干嘛的？", "4. What is the Frame Rate Demo page for?"),
-                answer: L10n.text("可通过该页面的开关和动画对比 80Hz 与 120Hz。开关仅改变 App 前台页面的刷新请求，不改变后台悬浮窗的刷新或播放策略；悬浮窗运行时系统仍可能保持 120Hz。实际刷新率由设备与系统决定。", "Use the switch and animations to compare 80 Hz and 120 Hz. The switch changes only foreground app refresh requests, not background PiP refresh or playback policy. The system may still maintain 120 Hz while PiP is running. The device and system determine the actual refresh rate.")
+                answer: L10n.text("关闭「强制120」后，App 内所有页面最高请求 80Hz，悬浮窗停止主动维持高刷。切到其他 App 后，可通过悬浮窗观察刷新率档位。显示的是系统回调频率，不是其他 App 的实际渲染帧率。", "With Force 120 Hz off, every page in this app requests at most 80 Hz. PiP stops requesting a high rate and shows the system callback rate, not another app’s rendered FPS.")
             ),
             makeQuestion(
                 question: L10n.text("5. 后台能一直保活吗？", "5. Can it stay alive in the background?"),

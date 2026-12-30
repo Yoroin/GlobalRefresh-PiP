@@ -92,6 +92,9 @@ enum CacheCleanupManager {
     }
 
     static func resetAllAppData() {
+        #if SELF_ISLAND
+        if #available(iOS 16.1, *) { SelfIsland.shared.stop() }
+        #endif
         NotificationCenter.default.post(name: willResetAllAppDataNotification, object: nil)
         AppDebugLogger.isDebugModeEnabled = false
         DiagnosticsRuntimeState.stopAppStateTracking()
