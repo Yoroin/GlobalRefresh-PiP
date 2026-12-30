@@ -5,8 +5,41 @@ TEMP="$(mktemp -d /tmp/pip-ios15-passive-logs.XXXXXX)"
 trap 'rm -rf "$TEMP"' EXIT
 SOURCE="$ROOT/pip_swift/pip_swift/ViewController.swift"
 rg -Fq 'static func makeNativeController(' "$ROOT/pip_swift/pip_swift/PiPCoexistenceExperiment.swift"
-# Content refresh is a separate experiment; startup, source geometry and audio stay unchanged.
+# Retirement is guarded out on iOS 15. Its runtime gates are exercised by test_controls_trace.
+for member in 'func retireNativeController' 'var needsFreshNativeController'; do
+    rg -F -A1 "private $member" "$SOURCE" | rg -Fq 'guard #available(iOS 16.0, *), usesIOS15NativeContentRefresh'
+done
+rg -Fq 'if hasPreparedPiPInfrastructure, needsFreshNativeController {' "$SOURCE"
+rg -Fq 'let acceptsSubpixelSource = !self.shouldUsePlayerLayerPiPCompatibility && self.clampedPiPHeight <= 1.01' "$SOURCE"
+rg -Fq 'if clampedPiPHeight <= 1.01 { legacyRetryHeight = clampedPiPHeight }' "$SOURCE"
+rg -Fq 'self.startPiPSmoothly(preservingMinimumHeight: self.shortcutRetryPreservesMinimumHeight)' "$SOURCE"
+# Compare the remaining startup, retry and audio code with the original iOS 15 path.
+# Reopening may also size the host, but the hidden appearance stays hidden-only.
+rg -Fq 'if isHiddenReferenceSession || clockRecovery == .reopening {' "$SOURCE"
 awk '
+    /^            if isHiddenReferenceSession \|\| clockRecovery == \.reopening \{$/ {
+        if (getline <= 0 || $0 != "                contentController.view.frame = CGRect(origin: .zero, size: currentPiPSize)") exit 1
+        print "            if isHiddenReferenceSession {"
+        print
+        if (getline <= 0 || $0 != "            }") exit 1
+        if (getline <= 0 || $0 != "            if isHiddenReferenceSession {") exit 1
+        next
+    }
+    /^        if hasPreparedPiPInfrastructure, needsFreshNativeController \{/ { retirement=1; next }
+    retirement && /^        }$/ { retirement=0; next }
+    retirement { next }
+    /^        pipControllerGeneration \+= 1$/ { next }
+    /^        AppDebugLogger.logRuntime\("PiP controller created: generation=/ { next }
+    /^            self.retireNativeController\(reason: "startup timeout"\)$/ { next }
+    /^        retireNativeController\(reason: "legacy retry"\)$/ { next }
+    /^        if clampedPiPHeight <= 1\.01 \{ legacyRetryHeight = clampedPiPHeight }$/ { next }
+    { sub(/!self.shouldUsePlayerLayerPiPCompatibility && self.clampedPiPHeight <= 1\.01$/, "self.isHiddenReferenceSession \\&\\& self.isPiPVisuallyHidden") }
+    { sub(/self.startPiPSmoothly\(preservingMinimumHeight: self.shortcutRetryPreservesMinimumHeight\)$/, "self.startPiPSmoothly()") }
+    /^        guard needsLegacyPiPCompatibility, !shouldUsePlayerLayerPiPCompatibility, !didRetryLegacyPiPStart,$/ {
+        if (getline <= 0 || $0 !~ /^              !shortcutRetryPreservesMinimumHeight else \{$/) exit 1
+        print "        guard needsLegacyPiPCompatibility, !shouldUsePlayerLayerPiPCompatibility, !didRetryLegacyPiPStart else {"
+        next
+    }
     /^                if usesIOS15NativeContentRefresh {/ { nativeControls=1; next }
     nativeControls && /^                } else {/ { next }
     nativeControls && /pipController = AVPictureInPictureController\(contentSource: contentSource\)/ {
@@ -23,7 +56,9 @@ awk '
     /logIOS15PiPStartupCheckpoint\(/ { next }
     { print }
 ' "$SOURCE" > "$TEMP/without-logs.swift"
-git -C "$ROOT" show 7e3c921:pip_swift/pip_swift/ViewController.swift > "$TEMP/official.swift"
+# Only the old, unused clock label was removed; keep comparing the overlay and host.
+git -C "$ROOT" show 7e3c921:pip_swift/pip_swift/ViewController.swift |
+    sed '/^        clockLabel = UILabel()/,/^        }$/d' > "$TEMP/official.swift"
 for method in preparePiPInfrastructureIfNeeded setupPiPSourceView setupPip setupCustomView \
               attachCustomViewToPiPContent requestPiPStartWhenReady piPStartRetryDelay \
               schedulePiPStartTimeout retryPiPStartWithLegacyControlsStyleFallbackIfNeeded \
@@ -45,4 +80,4 @@ for event in 'native construction' 'readiness' 'startPictureInPicture requested'
              'willStart callback' 'didStart callback' 'failedToStart callback'; do
     rg -Fq "\"$event\"" "$SOURCE"
 done
-printf 'PASS: original host, readiness, timeouts, retries, audio and media source unchanged; construction factory uses native init on iOS15 (runtime policy tested separately)\n'
+printf 'PASS: legacy host, audio and startup baseline with guarded controller rebuilds and minimum-height retries\n'

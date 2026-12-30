@@ -2,6 +2,26 @@
 
 [简体中文](IMPLEMENTATION.md) | English
 
+## 1.1.3 self-signed builds
+
+`master` builds `_普通版.ipa` and `组件版` builds `_组件版.ipa`. Share one version, one ten-digit build and one release such as `v1.1.3`. Attach both original GitHub IPAs and a combined `SHA256SUMS`.
+
+Both editions check the same stable release unless the user opts into betas. For equal builds the current edition takes priority. If only one edition ships, both clients can see the update and switching requires manual installation. Only matching uploaded assets qualify. For ASCII transport names (`_standard.ipa` or `_widgets.ipa`), set the label to the complete corresponding Chinese GitHub filename. Quark copies use `全局高刷_VERSION_YY.MM.DD_普通版.ipa` or `全局高刷_VERSION_YY.MM.DD_组件版（自签要求较高）.ipa`. The export derives the date from the build and refuses to overwrite an existing file.
+
+Run these commands from the repository root. Set `SIM_UDID` to the identifier of a booted iOS simulator. Use an empty release directory.
+
+```sh
+GR_TEST_SIMULATOR_ID="${SIM_UDID:?}" bash tests/test_self_state.sh
+bash tests/test_beta5_update.sh
+out=$(mktemp -d)
+GR_DRIVE_DIR="$HOME/Downloads" bash tools/package-self.sh --release "$out"
+bash tests/verify_self_release.sh "$out"
+```
+
+The script uses `PIP_REFRESH_COMPARISON` for Standard. For the widget variants it adds `SELF_ISLAND` and builds and embeds the extension separately. Building the main project alone does not package the extension. Pre-signing validation cannot verify shared keychain access after re-signing on a device.
+
+## Historical implementation: 1.1.2
+
 This guide describes the default VideoCall and PiP-only configuration in the `1.1.2` source. See the [README](../README_EN.md) for the project overview, route comparison, installation, and release notes.
 
 ## 1. PiP Content Updates and Display Refresh Rate

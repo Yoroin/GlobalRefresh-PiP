@@ -136,9 +136,6 @@ private struct AdaptiveLayoutMetrics {
     var versionTitleSize: CGFloat { isCompact ? 28 : 34 }
     var versionNumberSize: CGFloat { isCompact ? 27 : 32 }
     var versionDividerPadding: CGFloat { isNarrow ? 34 : 52 }
-    var versionReservedControlsHeight: CGFloat { isCompact ? 0 : 46 }
-    var versionReservedControlsTopPadding: CGFloat { isCompact ? 0 : 24 }
-    var versionCopyLogRowHeight: CGFloat { isCompact ? 44 : 54 }
     var versionFAQRowCenterY: CGFloat { isCompact ? min(410, max(372, longSide - 158)) : 452 }
     var versionKeepAliveInfoCenterY: CGFloat { isCompact ? 266 : 318 }
     var panelWidth300: CGFloat { min(300, shortSide - 24) }
@@ -185,13 +182,9 @@ struct PiPHomeView: View {
     @State private var isEngineRouteInfoVisible = false
     @State private var isShortcutInstallGuidePresented = false
     @State private var isShortcutRiskConfirmationPresented = false
-    @State private var isRefreshTrialInfoPresented = false
     @State private var languageRefreshToken = 0
     @AppStorage(L10n.languageOverrideKey) private var languageOverrideRawValue = ""
     @AppStorage(PiPShortcutFeatureAccess.enabledKey) private var shortcutFeaturesEnabled = false
-    @AppStorage(PiPRefreshRequestTrial.backgroundModeKey) private var trialBackgroundMode = PiPRefreshRequestTrial.BackgroundMode.visibilityPaused.rawValue
-    @AppStorage(PiPRefreshRequestTrial.content120Key) private var trialContent120 = false
-    @AppStorage(PiPRefreshRequestTrial.content60Key) private var trialContent60 = false
     @AppStorage(FrameRatePreference.experimentProfileKey) private var frameRateExperimentProfileRawValue = FrameRateExperimentProfile.followSwitch.rawValue
     @AppStorage("frameRateDemo.customMinimum") private var customFrameRateMinimum: Double = 30
     @AppStorage("frameRateDemo.customMaximum") private var customFrameRateMaximum: Double = 120
@@ -208,9 +201,6 @@ struct PiPHomeView: View {
     let pipStoppedAtLabel: String
     let pipRuntimeStartedAt: Date?
     let overlayResetToken: Int
-    let isScrollingEnabled: Bool
-    let isClockModeEnabled: Bool
-    let isClockModeAvailable: Bool
     let isDarkModeForced: Bool
     let isCurrentAppearanceDark: Bool
     let isPiPStoppedNotificationEnabled: Bool
@@ -227,10 +217,10 @@ struct PiPHomeView: View {
     let onTogglePiP: () -> Void
     let onStartAndHidePiP: () -> Void
     let onShowTutorial: () -> Void
+    let onShowRefreshComparison: () -> Void
+    let onShowSelfTool: (SelfTool) -> Void
     let onToggleStyle: () -> Void
     let onCustomizeHeight: () -> Void
-    let onToggleScrolling: () -> Void
-    let onSetClockMode: (Bool) -> Void
     let onToggleAppearanceMode: () -> Void
     let onSetPiPStoppedNotificationEnabled: (Bool) -> Void
     let onSetBackgroundInterruptionNotificationEnabled: (Bool) -> Void
@@ -491,90 +481,25 @@ struct PiPHomeView: View {
             .fixedSize(horizontal: true, vertical: false)
     }
 
+    private static let strategySymbol = UIImage(systemName: "flask") == nil ? "slider.horizontal.3" : "flask"
+
     private var refreshRequestTrialMenu: some View {
-        Menu {
-            Picker(L10n.text("后台刷新驱动", "Background driver"), selection: Binding(
-                get: { trialBackgroundMode },
-                set: {
-                    trialBackgroundMode = $0
-                    PiPRefreshRequestTrial.select(
-                        background: PiPRefreshRequestTrial.BackgroundMode(rawValue: $0) ?? .visibilityPaused,
-                        contentFPS: trialContent60 ? 60 : 30, content120: trialContent120
-                    )
-                }
-            )) {
-                Text(L10n.text("隐藏／收起时暂停 · beta3", "Pause when hidden/stashed · beta3"))
-                    .tag(PiPRefreshRequestTrial.BackgroundMode.visibilityPaused.rawValue)
-                Text(L10n.text("保留 · 不指定帧率", "Keep · system default"))
-                    .tag(PiPRefreshRequestTrial.BackgroundMode.systemDefault.rawValue)
-                Text(L10n.text("保留 · 明确请求120Hz", "Keep · request 120Hz"))
-                    .tag(PiPRefreshRequestTrial.BackgroundMode.explicit120.rawValue)
-            }
-            Picker(L10n.text("内容基础帧率", "Content baseline"), selection: Binding(
-                get: { trialContent60 },
-                set: {
-                    trialContent60 = $0
-                    PiPRefreshRequestTrial.select(background: PiPRefreshRequestTrial.backgroundMode,
-                                                  contentFPS: $0 ? 60 : 30, content120: trialContent120)
-                }
-            )) {
-                Text("30 fps").tag(false)
-                Text("60 fps").tag(true)
-            }
-            .disabled(trialContent120)
-            Toggle(L10n.text("内容明确请求120Hz", "Request content 120Hz"), isOn: Binding(
-                get: { trialContent120 },
-                set: {
-                    trialContent120 = $0
-                    PiPRefreshRequestTrial.select(background: PiPRefreshRequestTrial.backgroundMode,
-                                                  contentFPS: trialContent60 ? 60 : 30, content120: $0)
-                }
-            ))
-            Menu(L10n.text("快速对照组", "Comparison presets")) {
-                Button(L10n.text("A · beta3：按可见性暂停＋30fps", "A · beta3: visibility pause + 30fps")) {
-                    PiPRefreshRequestTrial.select(background: .visibilityPaused, contentFPS: 30)
-                }
-                Button(L10n.text("B · 保留后台驱动＋30fps", "B · keep default driver + 30fps")) {
-                    PiPRefreshRequestTrial.select(background: .systemDefault, contentFPS: 30)
-                }
-                Button(L10n.text("C · 后台120Hz＋30fps", "C · background 120Hz + 30fps")) {
-                    PiPRefreshRequestTrial.select(background: .explicit120, contentFPS: 30)
-                }
-                Button(L10n.text("D · 1.1.1请求参照：保留＋60fps", "D · 1.1.1 policy reference: keep + 60fps")) {
-                    PiPRefreshRequestTrial.select(background: .systemDefault, contentFPS: 60)
-                }
-            }
-            Button {
-                let info = Bundle.main.infoDictionary ?? [:]
-                let version = info["CFBundleShortVersionString"] as? String ?? ""
-                let build = info["CFBundleVersion"] as? String ?? ""
-                UIPasteboard.general.string = "GlobalRefresh beta4 refresh comparison\nVersion: \(version) (\(build))\nTime: \(ISO8601DateFormatter().string(from: Date()))\n\(PiPRefreshRequestTrial.summary)\nRequested policy only; export diagnostics for actual driver running/stopped events. Not measured system FPS or proof of coexistence."
-            } label: {
-                Label(L10n.text("复制当前对照设置", "Copy comparison settings"), systemImage: "doc.on.doc")
-            }
-            Button {
-                isRefreshTrialInfoPresented = true
-            } label: {
-                Label(L10n.text("对照说明", "Comparison details"), systemImage: "info.circle")
-            }
+        let enabled = !pipEngineRoute.usesPlayerLayer && KeepAlivePolicy.current == .pipOnly
+        return Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            onShowRefreshComparison()
         } label: {
-            Image(systemName: "flask")
+            Image(systemName: Self.strategySymbol)
                 .font(.system(size: 19, weight: .semibold))
-                .foregroundColor(Color(UIColor.systemBlue))
-                .frame(width: 40, height: 44)
+                .foregroundColor(Color(enabled ? UIColor.systemBlue : UIColor.tertiaryLabel))
+                .modifier(HomeHeaderIconGlass(isDark: isCurrentAppearanceDark))
+                .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
-        .accessibilityLabel(L10n.text("刷新请求对照", "Refresh request comparison"))
-        .help(L10n.text("刷新请求对照", "Refresh request comparison"))
-        .disabled(pipEngineRoute.usesPlayerLayer || KeepAlivePolicy.current != .pipOnly)
-        .alert(L10n.text("刷新请求对照", "Refresh Request Comparison"), isPresented: $isRefreshTrialInfoPresented) {
-            Button(L10n.ok, role: .cancel) {}
-        } message: {
-            Text(L10n.text(
-                "适用于默认VideoCall＋仅PiP。\n后台驱动：按可见性暂停＝beta3策略，隐藏／收起／锁屏等状态才暂停；保留不指定帧率＝驱动持续存在但由系统调度；明确120Hz＝保留驱动并明确请求120Hz。\n\n30／60fps控制悬浮窗内容更新；内容120Hz打开时暂时覆盖基础帧率，关闭后恢复原选择。\n\n内容设置立即应用；后台设置在下次退到后台时应用，不重建悬浮窗。三种后台模式都不改变App前台80／120Hz开关。\n\nA→B先比较是否保留驱动，B→C比较是否明确120Hz，B→D比较30／60fps。D只对照1.1.1刷新请求，不是完整回退；1.1.0fix隐藏内容策略也不同。\n\n两项120Hz在此前实测中均可能造成弹幕卡顿，也可能影响耗电、熄屏和实际高刷效果。驱动及内容请求不是实测帧率，不保证后台保活；日志区分设置与实际运行／停止。",
-                "Default VideoCall + PiP-only. Visibility pause retains the beta3 policy: pause the extra driver only when hidden, stashed or locked. System default keeps the driver without an explicit frame-rate request. Explicit120 keeps it and requests120Hz.\n\nContent30/60fps controls PiP content updates. Content120 temporarily overrides that baseline. Content changes apply immediately; background policies apply on the next background transition without restarting PiP. Foreground80/120 preferences are unchanged.\n\nCompare A/B for driver presence, B/C for explicit120 and B/D for30/60fps. D references only the1.1.1 refresh policy, not a full rollback.1.1.0fix also differs in hidden content behavior.\n\nBoth120 options may cause danmaku stutter and affect power, auto-lock or actual refresh. Requests are not measured FPS or a keep-alive guarantee; diagnostics distinguish requested policy from driver running/stopped events."
-            ))
-        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L10n.refreshStrategy)
+        .help(L10n.refreshStrategy)
+        .disabled(!enabled)
     }
 
     private var keepAliveModeButton: some View {
@@ -1152,7 +1077,7 @@ struct PiPHomeView: View {
                             if pipEngineRoute.usesPlayerLayer {
                                 return L10n.text("下次打开自动恢复当前高度；备选方案若记住1pt，会自动回显22pt，避免白线过细看不清楚", "Restore this height next time. In the alternative route, remembered 1 pt opens as 22 pt so the thin line remains visible.")
                             }
-                            return L10n.text("下次打开自动恢复当前高度，0.1pt自动恢复44pt", "Restore this height next time. 0.1 pt restores to 44 pt automatically.")
+                            return L10n.text("下次打开自动恢复当前高度，包括 0.1pt", "Restore the last height on startup, including 0.1 pt.")
                         }
                     )
 
@@ -1166,6 +1091,32 @@ struct PiPHomeView: View {
 
                     EngineRouteStatusRow(route: pipEngineRoute)
                         .id("engine-status-\(languageIdentity)")
+
+                    #if SELF_ISLAND
+                    if #available(iOS 16.1, *), SelfSignedPolicy.widgetInstalled {
+                        Button { runAfterDismissingSettings { onShowSelfTool(.island) } } label: {
+                            HStack {
+                                Label(SelfTool.island.title, systemImage: "capsule")
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                            }.font(.subheadline.bold()).frame(minHeight: 44).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                    Button { runAfterDismissingSettings { onShowSelfTool(.widgets) } } label: {
+                        HStack {
+                            Label(L10n.text("小组件检查", "Widget Check"), systemImage: "square.grid.2x2")
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                        }.font(.subheadline.bold()).frame(minHeight: 44).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                    #endif
+                    Button { runAfterDismissingSettings { onShowSelfTool(.history) } } label: {
+                        HStack {
+                            Label(L10n.text("历史运行记录", "Run History"), systemImage: "clock.arrow.circlepath")
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                        }.font(.subheadline.bold()).frame(minHeight: 44).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
 
                     Divider()
                         .opacity(0.42)
@@ -1208,8 +1159,8 @@ struct PiPHomeView: View {
                             title: L10n.text("快捷指令安装", "Shortcuts Setup"),
                             systemImage: "link.circle.fill",
                             statusText: L10n.text(
-                                "通过 iCloud 链接导入；请先将悬浮窗拖到侧边吸附，再使用一键0.1pt",
-                                "Import using iCloud links. Dock PiP to the side before using One-tap 0.1 pt."
+                                "通过 iCloud 链接导入，VideoCall 支持直接以 0.1pt 开启",
+                                "Import using iCloud links. VideoCall can start directly at 0.1 pt."
                             )
                         ) {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -1252,41 +1203,6 @@ struct PiPHomeView: View {
                         isOn: pipStatusInfoPersistentBinding,
                         statusText: { isOn in
                             isOn ? L10n.text("使首页的悬浮窗状态时间常驻展示", "Keep PiP runtime visible on the home page.") : L10n.text("关闭后点开状态时间会按普通弹窗自动收起", "When off, the status panel auto-hides like a normal popover.")
-                        }
-                    )
-
-                    Divider()
-                        .opacity(0.42)
-
-                    SettingsToggleRow(
-                        title: L10n.text("时间悬浮窗", "Clock PiP"),
-                        systemImage: "clock.fill",
-                        isOn: clockModeBinding,
-                        isEnabled: isClockModeAvailable && !pipEngineRoute.usesPlayerLayer,
-                        statusText: { isOn in
-                            if pipEngineRoute.usesPlayerLayer {
-                                return L10n.text("备选方案固定使用视频文本素材，暂不支持时间悬浮窗", "The alternative route uses fixed video text and does not support Clock PiP.")
-                            }
-                            guard isClockModeAvailable else {
-                                return L10n.text("iOS 26 以下会导致120Hz失效，已强制禁用", "Disabled below iOS 26 because it may break 120 Hz.")
-                            }
-                            return isOn ? L10n.text("打开后悬浮窗显示时分秒", "Show hours, minutes, and seconds in PiP.") : L10n.text("关闭后恢复原有文本滚动内容", "Restore the original scrolling text content.")
-                        }
-                    )
-
-                    Divider()
-                        .opacity(0.42)
-
-                    SettingsToggleRow(
-                        title: L10n.text("悬浮窗内容滚动", "PiP Text Scrolling"),
-                        systemImage: "text.alignleft",
-                        isOn: scrollingBinding,
-                        isEnabled: !isClockModeEnabled && !pipEngineRoute.usesPlayerLayer,
-                        statusText: { _ in
-                            if pipEngineRoute.usesPlayerLayer {
-                                return L10n.text("备选方案固定使用视频文本素材，内容滚动不可调节", "The alternative route uses fixed video text, so text scrolling is unavailable.")
-                            }
-                            return L10n.text("关闭后可停止文本滚动，仅防止晃眼，并不影响全局120，仅文本悬浮窗生效", "Stops text scrolling only. It does not affect 120 Hz and only applies to text PiP.")
                         }
                     )
 
@@ -1516,20 +1432,6 @@ struct PiPHomeView: View {
         )
     }
 
-    private var scrollingBinding: Binding<Bool> {
-        Binding(
-            get: { pipEngineRoute.usesPlayerLayer ? false : isScrollingEnabled },
-            set: { newValue in
-                guard !pipEngineRoute.usesPlayerLayer else { return }
-                guard !isClockModeEnabled else { return }
-                guard newValue != isScrollingEnabled else { return }
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                dismissPiPStatusInfoIfNeededRespectingPersistence()
-                onToggleScrolling()
-            }
-        )
-    }
-
     private var pipStoppedNotificationBinding: Binding<Bool> {
         Binding(
             get: { isPiPStoppedNotificationEnabled },
@@ -1550,19 +1452,6 @@ struct PiPHomeView: View {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 dismissPiPStatusInfoIfNeededRespectingPersistence()
                 onSetBackgroundInterruptionNotificationEnabled(newValue)
-            }
-        )
-    }
-
-    private var clockModeBinding: Binding<Bool> {
-        Binding(
-            get: { pipEngineRoute.usesPlayerLayer ? false : isClockModeEnabled },
-            set: { newValue in
-                guard !pipEngineRoute.usesPlayerLayer else { return }
-                guard newValue != isClockModeEnabled else { return }
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                dismissPiPStatusInfoIfNeededRespectingPersistence()
-                onSetClockMode(newValue)
             }
         )
     }
@@ -1687,6 +1576,213 @@ struct PiPHomeView: View {
     }
 }
 
+#if PIP_REFRESH_COMPARISON
+struct PiPRefreshComparisonRuntime {
+    enum Phase: Equatable { case idle, starting, stopping, running }
+    static let didChangeNotification = Notification.Name("PiPRefreshComparisonRuntimeChanged")
+    var canEdit = true
+    var phase: Phase = .idle
+}
+
+final class PiPRefreshComparisonViewController: UIViewController {
+    private let readRuntime: () -> PiPRefreshComparisonRuntime
+    private let onSelect: (PiPRefreshRequestTrial.Configuration) -> Bool
+
+    init(readRuntime: @escaping () -> PiPRefreshComparisonRuntime,
+         onSelect: @escaping (PiPRefreshRequestTrial.Configuration) -> Bool) {
+        self.readRuntime = readRuntime
+        self.onSelect = onSelect
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private var contentHeight: CGFloat = 344
+
+    func configureStrategySheet() {
+        configureAdaptivePageSheet(preferredHeightRatio: 0.45)
+        guard #available(iOS 16.0, *), let sheet = sheetPresentationController else { return }
+        let id = UISheetPresentationController.Detent.Identifier("refreshStrategy")
+        let fit = UISheetPresentationController.Detent.custom(identifier: id) { [weak self] context in
+            min(context.maximumDetentValue, self?.contentHeight ?? 344)
+        }
+        if #available(iOS 26.1, *) {
+            fit.backgroundEffect = UIGlassEffect(style: .clear)
+        }
+        sheet.detents = [fit]
+        sheet.selectedDetentIdentifier = id
+        sheet.prefersScrollingExpandsWhenScrolledToEdge = false
+        sheet.prefersEdgeAttachedInCompactHeight = true
+    }
+
+    private func fitHeight(_ height: CGFloat) {
+        guard #available(iOS 16.0, *), height.isFinite, height > 0,
+              abs(contentHeight - height) > 1, let sheet = sheetPresentationController else { return }
+        contentHeight = ceil(height)
+        if view.window == nil {
+            sheet.invalidateDetents()
+        } else {
+            sheet.animateChanges { sheet.invalidateDetents() }
+        }
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        let contentView = applyLegacyGlassSheetBackground()
+        let host = UIHostingController(rootView: PiPRefreshComparisonView(
+            readRuntime: readRuntime, onSelect: onSelect, onHeightChange: { [weak self] height in
+                self?.fitHeight(height)
+            }
+        ))
+        embedGlassSheet(host, in: contentView)
+    }
+}
+
+private struct PiPRefreshComparisonView: View {
+    private let onHeightChange: (CGFloat) -> Void
+    @State private var selectedPreset: PiPRefreshRequestTrial.Preset
+    @State private var savedConfiguration: PiPRefreshRequestTrial.Configuration
+    @State private var savedForNextStart = false
+    @State private var runtime: PiPRefreshComparisonRuntime
+    let readRuntime: () -> PiPRefreshComparisonRuntime
+    let onSelect: (PiPRefreshRequestTrial.Configuration) -> Bool
+
+    init(readRuntime: @escaping () -> PiPRefreshComparisonRuntime,
+         onSelect: @escaping (PiPRefreshRequestTrial.Configuration) -> Bool,
+         onHeightChange: @escaping (CGFloat) -> Void) {
+        self.onHeightChange = onHeightChange
+        self.readRuntime = readRuntime
+        self.onSelect = onSelect
+        let saved = PiPRefreshRequestTrial.Configuration(
+            background: PiPRefreshRequestTrial.backgroundMode, content: PiPRefreshRequestTrial.contentMode
+        )
+        _selectedPreset = State(initialValue: .suggested(for: saved))
+        _savedConfiguration = State(initialValue: saved)
+        _runtime = State(initialValue: readRuntime())
+    }
+
+    private var hasChanges: Bool { selectedPreset.configuration != savedConfiguration }
+    private var canApply: Bool { hasChanges && runtime.canEdit }
+
+    private func applyRefreshTrial() {
+        guard canApply else { return }
+        let configuration = selectedPreset.configuration
+        guard onSelect(configuration) else { runtime = readRuntime(); return }
+        savedConfiguration = configuration
+        runtime = readRuntime()
+        savedForNextStart = runtime.phase == .idle || runtime.phase == .stopping
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+
+    private var currentTitle: String {
+        PiPRefreshRequestTrial.Preset.matching(savedConfiguration)?.title
+            ?? L10n.text("旧版配置", "Legacy settings")
+    }
+
+    private func presetRow(_ preset: PiPRefreshRequestTrial.Preset) -> some View {
+        let selected = selectedPreset == preset
+        return Button {
+            selectedPreset = preset
+        } label: {
+            HStack(spacing: 12) {
+                Text(verbatim: preset.title)
+                    .font(.system(size: 17, weight: .semibold, design: .rounded))
+                    .foregroundColor(.primary)
+                Spacer(minLength: 0)
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 21))
+                    .foregroundColor(selected ? .accentColor : Color.primary.opacity(0.5))
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .frame(minHeight: 54)
+            .background(selected ? Color.accentColor.opacity(0.14) : Color.clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    var body: some View {
+        ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(L10n.refreshStrategy)
+                            .font(.system(size: 23, weight: .bold))
+                            .accessibilityAddTraits(.isHeader)
+                        Text(L10n.text("当前档位：", "Current: ") + currentTitle)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(.primary)
+                    }
+                    Spacer(minLength: 8)
+                    Button(action: applyRefreshTrial) {
+                        Text(L10n.text("应用", "Apply"))
+                            .font(.system(size: 16, weight: .semibold))
+                            .frame(minWidth: 52, minHeight: 30)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .disabled(!canApply)
+                }
+                VStack(spacing: 0) {
+                    presetRow(.version110Fix)
+                    Divider().padding(.leading, 52)
+                    presetRow(.version112)
+                }
+                .background(Color(UIColor.secondarySystemGroupedBackground).opacity(0.86))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 10) {
+                    if let notice = applyNotice {
+                        Label(notice, systemImage: "checkmark.circle.fill")
+                            .font(.footnote)
+                            .foregroundColor(.primary)
+                    }
+                    if selectedPreset == .version110Fix {
+                        Label(L10n.text("可能导致 B 站弹幕忽快忽慢，部分锁 60 帧的游戏也会受影响。检测帧率的软件也会持续显示 120。", "Bilibili comments and games capped at 60 fps may stutter. Frame rate monitors will also keep showing 120 fps."), systemImage: "exclamationmark.triangle.fill")
+                            .font(.subheadline.bold())
+                            .foregroundColor(Color(UIColor { $0.userInterfaceStyle == .dark
+                                ? UIColor(red: 1, green: 0.48, blue: 0.46, alpha: 1)
+                                : UIColor(red: 0.76, green: 0.08, blue: 0.10, alpha: 1) }))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Text(L10n.text("点「应用」即可切换，无需重开悬浮窗。后台渲染设置在 App 退到后台时生效。数值为请求值，不代表实际帧率。",
+                                  "Tap Apply to switch without restarting PiP. Background settings take effect when the app moves to the background. Values are requests, not measured frame rates."))
+                        .font(.system(size: 15))
+                    Text(L10n.text("常看 B 站建议先用 1.1.2。部分用户觉得 1.1.0fix 滑动更流畅，想对比可以切换试试。", "Try 1.1.2 for Bilibili. Some users prefer scrolling on 1.1.0fix."))
+                        .font(.system(size: 15, weight: .semibold))
+                }
+                .foregroundColor(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 22)
+            .padding(.top, 24)
+            .padding(.bottom, 14)
+            .background(GeometryReader { proxy in
+                Color.clear
+                    .onAppear { onHeightChange(proxy.size.height) }
+                    .onChange(of: proxy.size.height) { onHeightChange($0) }
+            })
+        }
+        .onReceive(NotificationCenter.default.publisher(for: PiPRefreshComparisonRuntime.didChangeNotification)
+            .receive(on: DispatchQueue.main)) { _ in runtime = readRuntime() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+            .receive(on: DispatchQueue.main)) { _ in runtime = readRuntime() }
+        .onAppear { runtime = readRuntime() }
+    }
+
+    private var applyNotice: String? {
+        guard savedForNextStart, !hasChanges, runtime.phase == .idle || runtime.phase == .stopping else { return nil }
+        return L10n.text("配置已保存，下次开启悬浮窗时生效。", "Settings saved for the next PiP session.")
+    }
+}
+#endif
+
 private struct SettingsGearButton: View {
     let title: String
     let isExpanded: Bool
@@ -1742,7 +1838,6 @@ private struct AppearanceModeButton: View {
     let isCurrentAppearanceDark: Bool
 
     var body: some View {
-        let shape = Circle()
         let iconName = isCurrentAppearanceDark ? "moon.fill" : "circle.lefthalf.filled"
 
         ZStack {
@@ -1752,16 +1847,7 @@ private struct AppearanceModeButton: View {
                 .id(iconName)
                 .transition(.opacity.combined(with: .scale(scale: 0.82)))
         }
-        .frame(width: 42, height: 42)
-        .background(glassBackground(shape: shape))
-        .overlay(
-            shape.strokeBorder(
-                Color(UIColor.separator).opacity(isDarkModeForced ? 0.72 : 0.52),
-                lineWidth: 1
-            )
-        )
-        .clipShape(shape)
-        .contentShape(shape)
+        .modifier(HomeHeaderIconGlass(isDark: isCurrentAppearanceDark, emphasized: isDarkModeForced))
         .animation(.spring(response: 0.24, dampingFraction: 0.78), value: isCurrentAppearanceDark)
         .accessibilityLabel(
             Text(
@@ -1772,21 +1858,32 @@ private struct AppearanceModeButton: View {
         )
     }
 
-    private func glassBackground(shape: Circle) -> AnyView {
+}
+
+private struct HomeHeaderIconGlass: ViewModifier {
+    let isDark: Bool
+    var emphasized = false
+
+    func body(content: Content) -> some View {
+        let shape = Circle()
+        content
+            .frame(width: 42, height: 42)
+            .background(glassBackground(shape: shape))
+            .overlay(shape.strokeBorder(Color(UIColor.separator).opacity(emphasized ? 0.72 : 0.52), lineWidth: 1))
+            .clipShape(shape)
+            .contentShape(shape)
+    }
+
+    @ViewBuilder private func glassBackground(shape: Circle) -> some View {
         if #available(iOS 26.0, *) {
-            return AnyView(
-                shape
-                    .fill(Color(UIColor.secondarySystemBackground).opacity(isCurrentAppearanceDark ? 0.38 : 0.22))
-                    .glassEffect(.regular.interactive(), in: shape)
-            )
-        }
-        return AnyView(
+            shape
+                .fill(Color(UIColor.secondarySystemBackground).opacity(isDark ? 0.38 : 0.22))
+                .glassEffect(.regular.interactive(), in: shape)
+        } else {
             shape
                 .fill(.regularMaterial)
-                .overlay(
-                    shape.fill(Color(UIColor.secondarySystemGroupedBackground).opacity(isCurrentAppearanceDark ? 0.54 : 0.38))
-                )
-        )
+                .overlay(shape.fill(Color(UIColor.secondarySystemGroupedBackground).opacity(isDark ? 0.54 : 0.38)))
+        }
     }
 }
 
@@ -1819,16 +1916,6 @@ private struct SettingsGlassContainer: ViewModifier {
     }
 }
 
-private struct DebugModeStatusLabelFrameKey: PreferenceKey {
-    static var defaultValue: CGRect = .zero
-
-    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
-        let next = nextValue()
-        guard next != .zero else { return }
-        value = next
-    }
-}
-
 private struct VersionDescriptionFrameKey: PreferenceKey {
     static var defaultValue: CGRect = .zero
 
@@ -1849,15 +1936,13 @@ private struct VersionDescriptionReferenceHeightKey: PreferenceKey {
 
 struct VersionPageView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.openURL) private var openURL
     let isDebugModeEnabled: Bool
     @Binding var isDebugPanelVisible: Bool
     let keepAlivePolicy: KeepAlivePolicy
-    let isDebugDiagnosticsEnabled: Bool
     let debugPanelResetToken: Int
     let onShowChangelog: () -> Void
     let onShowFAQ: () -> Void
-    let onCopyDiagnosticsLog: () -> Void
-    let onShareDiagnosticsLog: () -> Void
     let onRequestCacheCleanup: () -> Void
     let onRequestUpdateCheck: () -> Void
     let onRequestClearAllData: () -> Void
@@ -1872,12 +1957,9 @@ struct VersionPageView: View {
     let onSetBetaUpdateChannelEnabled: (Bool) -> Void
     @State private var isKeepAliveInfoVisible = false
     @State private var isBetaInfoVisible = false
-    @State private var isDebugDiagnosticsInfoVisible = false
     @State private var isDebugPanelClosing = false
     @State private var displayedDebugModeEnabled: Bool
     @State private var displayedKeepAlivePolicy: KeepAlivePolicy
-    @State private var displayedDebugDiagnosticsEnabled: Bool
-    @State private var debugModeStatusLabelFrame: CGRect = .zero
     @State private var versionDescriptionFrame: CGRect = .zero
     @State private var versionDescriptionReferenceHeight: CGFloat = 0
     @State private var suppressNextCacheTap = false
@@ -1888,12 +1970,9 @@ struct VersionPageView: View {
         isDebugModeEnabled: Bool,
         isDebugPanelVisible: Binding<Bool>,
         keepAlivePolicy: KeepAlivePolicy,
-        isDebugDiagnosticsEnabled: Bool,
         debugPanelResetToken: Int,
         onShowChangelog: @escaping () -> Void,
         onShowFAQ: @escaping () -> Void,
-        onCopyDiagnosticsLog: @escaping () -> Void,
-        onShareDiagnosticsLog: @escaping () -> Void,
         onRequestCacheCleanup: @escaping () -> Void,
         onRequestUpdateCheck: @escaping () -> Void,
         onRequestClearAllData: @escaping () -> Void,
@@ -1910,12 +1989,9 @@ struct VersionPageView: View {
         self.isDebugModeEnabled = isDebugModeEnabled
         _isDebugPanelVisible = isDebugPanelVisible
         self.keepAlivePolicy = keepAlivePolicy
-        self.isDebugDiagnosticsEnabled = isDebugDiagnosticsEnabled
         self.debugPanelResetToken = debugPanelResetToken
         self.onShowChangelog = onShowChangelog
         self.onShowFAQ = onShowFAQ
-        self.onCopyDiagnosticsLog = onCopyDiagnosticsLog
-        self.onShareDiagnosticsLog = onShareDiagnosticsLog
         self.onRequestCacheCleanup = onRequestCacheCleanup
         self.onRequestUpdateCheck = onRequestUpdateCheck
         self.onRequestClearAllData = onRequestClearAllData
@@ -1930,14 +2006,13 @@ struct VersionPageView: View {
         self.onSetBetaUpdateChannelEnabled = onSetBetaUpdateChannelEnabled
         _displayedDebugModeEnabled = State(initialValue: isDebugModeEnabled)
         _displayedKeepAlivePolicy = State(initialValue: keepAlivePolicy)
-        _displayedDebugDiagnosticsEnabled = State(initialValue: isDebugDiagnosticsEnabled)
     }
 
     var body: some View {
         ZStack {
             Color(UIColor.systemGroupedBackground).ignoresSafeArea()
             GeometryReader { proxy in
-                if verticalSizeClass == .compact {
+                if verticalSizeClass == .compact || layout.isCompact || proxy.size.height < 720 {
                     ScrollView(.vertical, showsIndicators: true) {
                         versionPageContent
                             .frame(minHeight: proxy.size.height)
@@ -1959,7 +2034,6 @@ struct VersionPageView: View {
                     dismissDebugPanel()
                     dismissKeepAliveInfoPanel()
                     dismissBetaInfoPanel()
-                    dismissDebugDiagnosticsInfoPanel()
                 }
 
             HStack(alignment: .center) {
@@ -1976,7 +2050,6 @@ struct VersionPageView: View {
                     dismissDebugPanel()
                     dismissKeepAliveInfoPanel()
                     dismissBetaInfoPanel()
-                    dismissDebugDiagnosticsInfoPanel()
                     onRequestCacheCleanup()
                 } label: {
                     CacheCleanupButton()
@@ -1993,7 +2066,6 @@ struct VersionPageView: View {
                             dismissDebugPanel()
                             dismissKeepAliveInfoPanel()
                             dismissBetaInfoPanel()
-                            dismissDebugDiagnosticsInfoPanel()
                             onRequestClearAllData()
                         }
                 )
@@ -2004,7 +2076,6 @@ struct VersionPageView: View {
                     dismissDebugPanel()
                     dismissKeepAliveInfoPanel()
                     dismissBetaInfoPanel()
-                    dismissDebugDiagnosticsInfoPanel()
                     withAnimation(languageSwitchAnimation) {
                         L10n.toggleLanguageOverride()
                     }
@@ -2021,16 +2092,19 @@ struct VersionPageView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "clock.arrow.circlepath")
                             .font(.system(size: 15, weight: .bold))
-                        Text(L10n.changelog)
-                            .font(.system(size: 15, weight: .bold))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                        if layout.size.width >= 390 || L10n.usesChinese {
+                            Text(L10n.changelog)
+                                .font(.system(size: 15, weight: .bold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
                     }
                     .foregroundColor(Color(UIColor.systemBlue))
                     .padding(.horizontal, 14)
                     .frame(height: 38)
                 }
                 .buttonStyle(GlassCapsuleButtonStyle())
+                .accessibilityLabel(L10n.changelog)
                 .padding(.trailing, 20)
             }
             .frame(maxHeight: .infinity, alignment: .top)
@@ -2049,11 +2123,12 @@ struct VersionPageView: View {
 
 	                    VStack(spacing: 7) {
 	                        HStack(spacing: 8) {
-	                            Text(L10n.versionDisplay)
+	                            Text(AppChangelogCatalog.versionTitle(L10n.versionDisplay))
 	                                .font(.system(size: layout.versionNumberSize, weight: .bold, design: .rounded))
 	                                .foregroundColor(Color(UIColor.label))
 	                                .lineLimit(1)
-	                                .fixedSize(horizontal: true, vertical: true)
+	                                .minimumScaleFactor(0.65)
+	                                .fixedSize(horizontal: false, vertical: true)
 	                                .layoutPriority(3)
 
                                 if L10n.isBetaBuild {
@@ -2065,7 +2140,6 @@ struct VersionPageView: View {
                                     dismissDebugPanel()
                                     dismissKeepAliveInfoPanel()
                                     dismissBetaInfoPanel()
-                                    dismissDebugDiagnosticsInfoPanel()
                                     onRequestUpdateCheck()
                                 } label: {
                                     UpdateCheckButton(
@@ -2130,7 +2204,6 @@ struct VersionPageView: View {
                         Button {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             dismissDebugPanel()
-                            dismissDebugDiagnosticsInfoPanel()
                             withAnimation(.interpolatingSpring(mass: 0.45, stiffness: 420, damping: 36, initialVelocity: 0.12)) {
                                 isKeepAliveInfoVisible.toggle()
                             }
@@ -2186,22 +2259,9 @@ struct VersionPageView: View {
                         }
                     )
 
-                if !layout.isCompact {
-                    Color.clear
-                        .frame(height: layout.versionReservedControlsHeight)
-                        .padding(.top, layout.versionReservedControlsTopPadding)
-                }
+                Color.clear.frame(height: versionActionsGap)
 
-                if !layout.isCompact {
-                    VStack(spacing: layout.versionMainSpacing) {
-                        copyDiagnosticsLogButton
-                            .frame(height: layout.versionCopyLogRowHeight)
-                        if shouldShowDebugModeStatus {
-                            debugStatusLabels
-                        }
-                    }
-                    .offset(y: -diagnosticsDescriptionExpansion)
-                }
+                supportButtons
             }
             .padding(.horizontal, layout.versionHorizontalPadding)
             .padding(.top, layout.versionContentTopPadding)
@@ -2209,15 +2269,11 @@ struct VersionPageView: View {
             .animation(nil, value: displayedDebugModeEnabled)
 
             fixedFAQButtons
-            if layout.isCompact {
-                fixedCompactDiagnosticsControls
-            }
             fixedDebugPanel
             keepAliveInfoPanel
             if L10n.isBetaBuild {
                 betaInfoPanel
             }
-            debugDiagnosticsInfoPanel
         }
         .coordinateSpace(name: "versionPage")
         .animation(languageSwitchAnimation, value: languageRefreshToken)
@@ -2229,30 +2285,15 @@ struct VersionPageView: View {
         .onChange(of: isDebugModeEnabled) { newValue in
             guard newValue != displayedDebugModeEnabled else { return }
             displayedDebugModeEnabled = newValue
-            if !newValue {
-                dismissDebugDiagnosticsInfoPanel()
-            }
         }
         .onChange(of: keepAlivePolicy) { newValue in
             guard newValue != displayedKeepAlivePolicy else { return }
             displayedKeepAlivePolicy = newValue
         }
-        .onChange(of: isDebugDiagnosticsEnabled) { newValue in
-            guard newValue != displayedDebugDiagnosticsEnabled else { return }
-            displayedDebugDiagnosticsEnabled = newValue
-            if !newValue {
-                dismissDebugDiagnosticsInfoPanel()
-            }
-        }
         .onChange(of: debugPanelResetToken) { _ in
             dismissDebugPanel()
             dismissKeepAliveInfoPanel()
             dismissBetaInfoPanel()
-            dismissDebugDiagnosticsInfoPanel()
-        }
-        .onPreferenceChange(DebugModeStatusLabelFrameKey.self) { frame in
-            guard frame != .zero else { return }
-            debugModeStatusLabelFrame = frame
         }
         .onPreferenceChange(VersionDescriptionFrameKey.self) { frame in
             guard frame != .zero else { return }
@@ -2313,13 +2354,6 @@ struct VersionPageView: View {
         }
     }
 
-    private func dismissDebugDiagnosticsInfoPanel() {
-        guard isDebugDiagnosticsInfoVisible else { return }
-        withAnimation(.easeOut(duration: 0.16)) {
-            isDebugDiagnosticsInfoVisible = false
-        }
-    }
-
     private var debugPanelDismissDelay: TimeInterval { 0.18 }
 
     private func setDebugMode(_ isEnabled: Bool) {
@@ -2347,9 +2381,7 @@ struct VersionPageView: View {
     private func openGitHubLink() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         DiagnosticsRuntimeState.recordUserAction("打开GitHub")
-        dismissKeepAliveInfoPanel()
-        dismissBetaInfoPanel()
-        dismissDebugPanel()
+        dismissVersionPanels()
         if let url = URL(string: "https://github.com/Yoroin/GlobalRefresh-PiP") {
             UIApplication.shared.open(url)
         }
@@ -2407,73 +2439,42 @@ struct VersionPageView: View {
         .zIndex(4)
     }
 
-    private var copyDiagnosticsLogButton: some View {
-        HStack(spacing: 10) {
-            CopyLogButton(
-                title: L10n.text("复制诊断日志", "Copy Diagnostics"),
-                systemImage: "doc.text.magnifyingglass"
-            ) {
-                dismissDebugPanel()
-                dismissKeepAliveInfoPanel()
-                dismissDebugDiagnosticsInfoPanel()
-                onCopyDiagnosticsLog()
-            }
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                dismissDebugPanel()
-                dismissKeepAliveInfoPanel()
-                dismissDebugDiagnosticsInfoPanel()
-                onShareDiagnosticsLog()
-            } label: {
-                Image(systemName: "square.and.arrow.up")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(Color(UIColor.systemBlue))
-                    .frame(width: 44, height: 44)
-            }
-            .buttonStyle(GlassCapsuleButtonStyle())
-            .accessibilityLabel(L10n.text("分享完整诊断日志", "Share Full Diagnostics"))
-            .help(L10n.text("导出TXT并分享", "Export and Share TXT"))
-        }
+    private func dismissVersionPanels() {
+        dismissDebugPanel()
+        dismissKeepAliveInfoPanel()
+        dismissBetaInfoPanel()
     }
 
-	    private var debugModeStatusLabel: some View {
-	        Button {
-	            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            dismissDebugPanel()
-            dismissKeepAliveInfoPanel()
-            withAnimation(.interpolatingSpring(mass: 0.45, stiffness: 420, damping: 36, initialVelocity: 0.12)) {
-                isDebugDiagnosticsInfoVisible.toggle()
+    private var versionActionsGap: CGFloat {
+        // The FAQ row is an overlay. Keep both actions in the scrollable content below it.
+        let reserved: CGFloat = layout.isCompact || layout.isShortHome ? 46 : 70
+        guard versionDescriptionFrame != .zero else { return reserved }
+        let belowFAQ = fixedFAQRowCenterY + 23 + 12
+        let clearance = belowFAQ - versionDescriptionFrame.maxY - 2 * layout.versionMainSpacing
+        return max(clearance, reserved - diagnosticsDescriptionExpansion)
+    }
+
+    private var supportButtons: some View {
+        VStack(spacing: 12) {
+            SelfSupportButtons(compact: layout.isNarrow, dismissPanels: dismissVersionPanels)
+                .accessibilityIdentifier("about.feedback")
+
+            SelfSupportButton(
+                title: L10n.text("前往 App Store", "View on App Store"),
+                systemImage: "arrow.up.right.square"
+            ) {
+                dismissVersionPanels()
+                openURL(URL(string: "https://apps.apple.com/app/id6847932147")!)
             }
-        } label: {
-            HStack(spacing: 4) {
-                Text(L10n.text("调试模式已开启", "Debug Mode On"))
-                    .font(.system(size: 12, weight: .bold))
-                Image(systemName: "questionmark.circle.fill")
-                    .font(.system(size: 12, weight: .bold))
-            }
-            .foregroundColor(Color(UIColor.systemRed))
-            .padding(.leading, 9)
-            .padding(.trailing, 7)
-            .frame(height: 24)
-            .background(diagnosticsStatusBackground)
+            .accessibilityIdentifier("about.appStore")
         }
-        .buttonStyle(.plain)
-        .background(
-            GeometryReader { proxy in
-                Color.clear.preference(
-                    key: DebugModeStatusLabelFrameKey.self,
-                    value: proxy.frame(in: .global)
-                )
-            }
-	        )
-	    }
+    }
 
 	    private var betaVersionBadge: some View {
 	        Button {
 	            UIImpactFeedbackGenerator(style: .light).impactOccurred()
 	            dismissDebugPanel()
 	            dismissKeepAliveInfoPanel()
-	            dismissDebugDiagnosticsInfoPanel()
 	            withAnimation(.interpolatingSpring(mass: 0.45, stiffness: 420, damping: 36, initialVelocity: 0.12)) {
 	                isBetaInfoVisible.toggle()
 	            }
@@ -2492,48 +2493,6 @@ struct VersionPageView: View {
 	        }
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)
-    }
-
-    private var debugStatusLabels: some View {
-        debugModeStatusLabel
-    }
-
-    private var fixedCopyDiagnosticsLogButton: some View {
-        GeometryReader { proxy in
-            copyDiagnosticsLogButton
-                .frame(height: layout.versionCopyLogRowHeight)
-                .position(x: proxy.size.width / 2, y: diagnosticsFAQRowCenterY - 58)
-        }
-        .zIndex(4.5)
-    }
-
-    private var fixedCompactDiagnosticsControls: some View {
-        GeometryReader { proxy in
-            VStack(spacing: 6) {
-                copyDiagnosticsLogButton
-                    .frame(height: layout.versionCopyLogRowHeight)
-                if shouldShowDebugModeStatus {
-                    debugStatusLabels
-                }
-            }
-            .frame(height: compactDiagnosticsControlsHeight)
-            .position(x: proxy.size.width / 2, y: diagnosticsFAQRowCenterY - compactDiagnosticsControlsYOffset)
-        }
-        .zIndex(4.55)
-    }
-
-    private var debugDiagnosticsInfoPanel: some View {
-        GeometryReader { proxy in
-            debugDiagnosticsInfoPanelContent
-                .scaleEffect(isDebugDiagnosticsInfoVisible ? 1 : 0.92, anchor: .bottom)
-                .opacity(isDebugDiagnosticsInfoVisible ? 1 : 0)
-                .allowsHitTesting(isDebugDiagnosticsInfoVisible)
-                .position(
-                    x: proxy.size.width / 2,
-                    y: debugDiagnosticsInfoPanelCenterY(in: proxy)
-                )
-        }
-        .zIndex(7)
     }
 
     private var fixedDebugPanel: some View {
@@ -2640,72 +2599,6 @@ struct VersionPageView: View {
         .zIndex(6)
     }
 
-    private var debugDiagnosticsInfoPanelContent: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "waveform.path.ecg")
-                    .font(.system(size: 15, weight: .bold))
-                Text(L10n.text("调试模式已开启", "Debug Mode On"))
-                    .font(.system(size: 15, weight: .bold))
-            }
-            .foregroundColor(Color(UIColor.systemRed))
-
-            ScrollView(.vertical, showsIndicators: false) {
-                Text(debugModeStatusDescription)
-                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                    .foregroundColor(Color(UIColor.secondaryLabel))
-                    .lineSpacing(3)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-        .padding(.horizontal, 15)
-        .padding(.vertical, 13)
-        .frame(width: debugDiagnosticsInfoPanelWidth, height: debugDiagnosticsInfoPanelHeight, alignment: .leading)
-        .background(infoPanelBackground)
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(adaptiveGlassStrokeColor, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .shadow(color: Color.black.opacity(0.14), radius: 16, x: 0, y: 10)
-        .zIndex(6.2)
-    }
-
-    private var shouldShowDebugDiagnosticsStatus: Bool {
-        displayedDebugModeEnabled && displayedDebugDiagnosticsEnabled
-    }
-
-    private var shouldShowDebugModeStatus: Bool {
-        displayedDebugModeEnabled
-    }
-
-    private var compactStatusLabelCount: Int {
-        shouldShowDebugModeStatus ? 1 : 0
-    }
-
-    private var compactDiagnosticsControlsHeight: CGFloat {
-        layout.versionCopyLogRowHeight + CGFloat(compactStatusLabelCount) * 30 + (compactStatusLabelCount > 1 ? 6 : 0)
-    }
-
-    private var compactDiagnosticsControlsYOffset: CGFloat {
-        58 + CGFloat(compactStatusLabelCount) * 13
-    }
-
-    private var debugModeStatusLabelTopY: CGFloat {
-        let controlsCenterY = diagnosticsFAQRowCenterY - compactDiagnosticsControlsYOffset
-        return controlsCenterY - compactDiagnosticsControlsHeight / 2 + layout.versionCopyLogRowHeight + 6
-    }
-
-    private func debugDiagnosticsInfoPanelCenterY(in proxy: GeometryProxy) -> CGFloat {
-        let labelTopY = debugModeStatusLabelFrame == .zero
-            ? debugModeStatusLabelTopY
-            : debugModeStatusLabelFrame.minY
-        let preferredCenterY = labelTopY - 10 - debugDiagnosticsInfoPanelHeight / 2
-        let minimumCenterY = proxy.safeAreaInsets.top + debugDiagnosticsInfoPanelHeight / 2 + 8
-        return max(preferredCenterY, minimumCenterY)
-    }
-
     private var fixedFAQRowCenterY: CGFloat {
         guard versionDescriptionFrame != .zero else {
             return layout.versionFAQRowCenterY
@@ -2738,24 +2631,6 @@ struct VersionPageView: View {
     private var keepAliveInfoPanelCenterY: CGFloat { layout.versionKeepAliveInfoCenterY }
 
     private var betaInfoPanelCenterY: CGFloat { layout.versionKeepAliveInfoCenterY - 46 }
-
-	    private var debugDiagnosticsInfoPanelHeight: CGFloat {
-	        if shouldShowDebugDiagnosticsStatus {
-	            return layout.isCompact ? 176 : 164
-	        }
-	        return layout.isCompact ? 124 : 112
-	    }
-
-    private var debugDiagnosticsInfoPanelWidth: CGFloat {
-        min(320, UIScreen.main.bounds.width - 28)
-    }
-
-    private var debugModeStatusDescription: String {
-        if shouldShowDebugDiagnosticsStatus {
-            return L10n.text("调试模式已开启，可复制诊断日志、切换保活方案。当前已合并记录线程与性能信息，会记录主线程响应、UI帧间隔异常、CPU、内存、线程状态、热状态、电量、当前页面、悬浮窗状态和最近操作，可帮助开发者分析卡死、发热和后台异常。关闭调试模式后会一起关闭。", "Debug mode is on. Diagnostics include thread and performance data for investigating freezes, heat, and background issues. Turning debug mode off disables this logging.")
-        }
-        return L10n.text("调试模式已开启，但诊断监控当前未运行。若不是刚切换状态，请关闭后重新开启调试模式。", "Debug mode is on, but diagnostics are not running. If this is not a transient state, turn Debug Mode off and on again.")
-    }
 
     private var versionFlagBackground: AnyView {
         let shape = Capsule()
@@ -3016,7 +2891,7 @@ private struct GitHubLinkIcon: View {
     }
 }
 
-private struct CopyLogButton: View {
+struct SelfSupportButton: View {
     let title: String
     let systemImage: String
     let action: () -> Void
@@ -3036,7 +2911,7 @@ private struct CopyLogButton: View {
                     .minimumScaleFactor(0.74)
             }
             .foregroundColor(Color(UIColor.systemBlue))
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 7)
             .frame(maxWidth: 152)
             .frame(height: 44)
         }
@@ -3104,7 +2979,7 @@ private struct DebugModePanel: View {
             }
             .frame(height: 32)
 
-            Text(L10n.text("开启后记录卡顿、FPS、主线程、热状态与电量", "Records stutter, FPS, main thread, thermal state, and battery."))
+            Text(L10n.text("开启详细日志，基础采样和运行记录始终共用", "Enable detailed logs. Basic samples and run history are shared."))
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundColor(Color(UIColor.secondaryLabel))
                 .lineLimit(1)
@@ -3186,8 +3061,8 @@ private struct DebugModePanel: View {
             .frame(minHeight: 32)
 
             Text(L10n.text(
-                "无需开启调试模式。打开后会检查 GitHub 已发布的 Beta 版本；同版本正式版发布后优先提示正式版。",
-                "Debug Mode is not required. Checks published GitHub Beta releases; a stable release supersedes its prerelease."
+                "开启后同时检查 Beta 更新。",
+                "Also check for beta releases."
             ))
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundColor(Color(UIColor.secondaryLabel))
@@ -3273,16 +3148,19 @@ private struct VersionDescriptionView: View {
 
     var body: some View {
         VStack(spacing: isCompact ? 4 : 6) {
-            Text(text("增加悬浮窗后台保活、完全隐藏及与其他画中画并存保护", "Adds background keep-alive, fully hidden PiP and PiP coexistence protection"))
+            Text(text("增加悬浮窗保活、0.1pt完全隐藏及悬浮窗共存", "Adds PiP keep-alive, full hiding at 0.1 pt and PiP coexistence"))
             Text(text("启用悬浮窗后即可支持系统全局120Hz", "Enable PiP for system-wide refresh rates up to 120 Hz"))
             Text(text("适配 iOS 15–iOS 27", "Supports iOS 15–iOS 27"))
             HStack(spacing: 0) {
                 Text(text("原 Demo 项目：", "Original demo: "))
                 Link("CaiWanFeng", destination: URL(string: "https://github.com/CaiWanFeng/PiP")!)
                     .foregroundColor(Color(UIColor.systemBlue))
-                Text(text("，完善：", ", maintained by "))
+            }
+            HStack(spacing: 0) {
+                Text(text("自签版与 App Store 版均为 ", "Self-signed and App Store versions maintained by "))
                 Link("Yoroin", destination: URL(string: "http://www.coolapk.com/u/3233328")!)
                     .foregroundColor(Color(UIColor.systemBlue))
+                if usesChineseText || L10n.usesChinese { Text(" 维护") }
             }
             .lineLimit(1)
             .minimumScaleFactor(0.75)
@@ -3625,6 +3503,8 @@ private extension PiPShortcutAction {
             return L10n.text("隐藏悬浮窗", "Hide Floating Window")
         case .startAndHideFloatingWindow:
             return L10n.text("打开并隐藏悬浮窗", "Open and Hide")
+        case .toggleHiddenWindow:
+            return L10n.text("切换悬浮窗", "Toggle Overlay")
         }
     }
 
@@ -3636,6 +3516,8 @@ private extension PiPShortcutAction {
             return L10n.text("将已运行的悬浮窗缩小隐藏", "Shrinks the active PiP.")
         case .startAndHideFloatingWindow:
             return L10n.text("默认VideoCall＋仅PiP：未开启时直接以0.1pt启动，已开启时调整到0.1pt；其他模式保留兼容流程", "With default VideoCall and PiP-only keep-alive, starts at 0.1 pt when inactive or adjusts to 0.1 pt when active. Other modes retain their compatibility flow.")
+        case .toggleHiddenWindow:
+            return L10n.text("开启并隐藏或关闭悬浮窗", "Start hidden or stop.")
         }
     }
 
@@ -3647,6 +3529,8 @@ private extension PiPShortcutAction {
             return "eye.slash.fill"
         case .startAndHideFloatingWindow:
             return "pip.remove"
+        case .toggleHiddenWindow:
+            return "switch.2"
         }
     }
 }

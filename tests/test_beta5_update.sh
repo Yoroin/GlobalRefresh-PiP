@@ -13,3 +13,7 @@ done
 printf '}\n' >> "$TEMP/harness.swift"
 xcrun swiftc "$TEMP/version.swift" "$TEMP/harness.swift" -o "$TEMP/test"
 "$TEMP/test"
+for edition in STANDARD SELF_ISLAND; do
+    xcrun swiftc -D "$edition" "$TEMP/version.swift" "$ROOT/tests/update_channels.swift" -o "$TEMP/check"
+    "$TEMP/check"
+done

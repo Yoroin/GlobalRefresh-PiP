@@ -9,5 +9,4 @@ awk '/^enum PiPNativePostStartTrial /{copy=1} /^final class PiPCoexistenceExperi
 xcrun swiftc "$ROOT/tests/text_scrolling.swift" "$TEMP/render.swift" -o "$TEMP/test"
 "$TEMP/test"
 SOURCE="$ROOT/pip_swift/pip_swift/ViewController.swift"
-[[ $(rg -cF 'hiddenReferenceRenderView?.setTextScrollingEnabled(isScrollingEnabled)' "$SOURCE") == 2 ]]
-rg -qF 'content-update link retained' "$SOURCE"
+if rg -q 'setTextScrollingEnabled|updateScrollingText|scrollDisplayLink' "$SOURCE" "$TEMP/render.swift"; then exit 1; fi

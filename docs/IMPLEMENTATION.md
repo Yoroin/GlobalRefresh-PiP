@@ -2,6 +2,26 @@
 
 简体中文 | [English](IMPLEMENTATION_EN.md)
 
+## 1.1.3 自签版
+
+`master` 构建普通版（`_普通版.ipa`），`组件版` 构建组件版（`_组件版.ipa`）。两版共用版本号和十位构建号。正式发布时只创建一个 Release（如 `v1.1.3`），上传两份 GitHub 原名 IPA 和一个合并的 `SHA256SUMS`。
+
+两版默认检查同一个正式发布，只有主动开启 Beta 才会检查预发布。相同构建优先提示当前安装的版本。若新版只提供一个包，另一版也会收到提示，切换需手动安装。仅识别已上传的匹配附件；若 GitHub 改写中文名，仅接受 `_standard.ipa` 或 `_widgets.ipa` 与对应完整中文 label 一致的组合。夸克共用一个目录，格式为 `全局高刷_版本号_年.月.日_普通版.ipa` 或 `全局高刷_版本号_年.月.日_组件版（自签要求较高）.ipa`。日期取构建号前八位，转为 `YY.MM.DD`。网盘导出只复制，不覆盖同名文件。
+
+在仓库根目录执行下列命令。先启动指定的 iOS 模拟器，把 `SIM_UDID` 设置为其标识符。发布目录必须为空。
+
+```sh
+GR_TEST_SIMULATOR_ID="${SIM_UDID:?}" bash tests/test_self_state.sh
+bash tests/test_beta5_update.sh
+out=$(mktemp -d)
+GR_DRIVE_DIR="$HOME/Downloads" bash tools/package-self.sh --release "$out"
+bash tests/verify_self_release.sh "$out"
+```
+
+脚本为普通版指定 `PIP_REFRESH_COMPARISON`，组件版另加 `SELF_ISLAND` 并单独构建和嵌入扩展。直接构建主工程不会自动打出组件包。发布校验检查的是重签前的文件，不能代替真机验证共享钥匙串权限。
+
+## 历史实现：1.1.2
+
 本文以 `1.1.2` 源码为基准，记录默认 VideoCall + 仅 PiP 组合的行为。项目用途、方案对比、安装和版本日志见 [README](../README.md)。
 
 ## 1. PiP 内容更新与系统刷新率

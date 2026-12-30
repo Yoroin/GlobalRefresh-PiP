@@ -11,11 +11,13 @@ final class CADisplayLink {
     var preferredFramesPerSecond = 0
 }
 enum AppDebugLogger { static func logRuntime(_ message: String) {} }
+enum DiagnosticsRuntimeState { static func recordUserAction(_ message: String) {} }
 
 func runBeta4RefreshTests() {
     let defaults = UserDefaults.standard
     let keys = [PiPRefreshRequestTrial.background120Key, PiPRefreshRequestTrial.content120Key,
                 PiPRefreshRequestTrial.content60Key, PiPRefreshRequestTrial.baselineMigrationKey,
+                PiPRefreshRequestTrial.legacyContentKey,
                 PiPRefreshRequestTrial.backgroundModeKey, PiPRefreshRequestTrial.releaseBaselineMigrationKey,
                 "beta3.test.unrelated"]
     defer { keys.forEach { defaults.removeObject(forKey: $0) } }
@@ -92,5 +94,59 @@ func runBeta4RefreshTests() {
     PiPRefreshRequestTrial.select(background: .systemDefault, contentFPS: 30)
     PiPRefreshRequestTrial.migrateDefaultBaselineIfNeeded(isReleaseBuild: true)
     precondition(PiPRefreshRequestTrial.backgroundMode == .systemDefault, "Release migration must only run once")
-    print("PASS: beta4 defaults and all12 policy combinations; visibility-only pause, no foreground/other-route pause;30/60 and hardware-capped120; override restoration; selections survive startup")
+
+    typealias Trial = PiPRefreshRequestTrial
+    let old = Trial.Preset.version110Fix.configuration
+    let current = Trial.Configuration(background: .systemDefault, content: .fps60)
+    let stable = Trial.Preset.version112.configuration
+    precondition(old == .init(background: .explicit120, content: .legacy))
+    precondition(current == .init(background: .systemDefault, content: .fps60))
+    precondition(stable == .init(background: .systemDefault, content: .fps30))
+    precondition(Trial.Preset.allCases == [.version110Fix, .version112])
+    for background in Trial.BackgroundMode.allCases {
+        for content in Trial.ContentMode.allCases {
+            let settings = Trial.Configuration(background: background, content: content)
+            Trial.select(settings)
+            Trial.migrateDefaultBaselineIfNeeded()
+            precondition(Trial.backgroundMode == background && Trial.contentMode == content)
+            let exact: Trial.Preset? = settings == old ? .version110Fix : settings == stable ? .version112 : nil
+            precondition(Trial.Preset.matching(settings) == exact)
+            precondition(Trial.Preset.version110Fix.title == "1.1.0fix" && Trial.Preset.version112.title == "1.1.2")
+            let suggestion = Trial.Preset.suggested(for: settings)
+            precondition(suggestion == (background == .explicit120 ? .version110Fix : .version112))
+            precondition((settings == suggestion.configuration) == (settings == old || settings == stable))
+            precondition(Trial.backgroundMode == background && Trial.contentMode == content,
+                         "Suggesting a preset must not modify a saved beta configuration")
+            precondition(Trial.requestsBackground120(eligible: true) == (background == .explicit120))
+            precondition(!Trial.requestsBackground120(eligible: false))
+        }
+    }
+    let harness = RefreshComparisonSwitchHarness()
+    Trial.select(old)
+    let token = NotificationCenter.default.addObserver(forName: Trial.didChangeNotification,
+                                                        object: nil, queue: nil) { _ in
+        harness.observed.append(.init(background: Trial.backgroundMode, content: Trial.contentMode))
+    }
+    defer { NotificationCenter.default.removeObserver(token) }
+    for config in [current, stable, old] {
+        precondition(harness.applyRefreshComparisonConfiguration(config))
+    }
+    precondition(harness.observed == [current, stable, old], "Only publish complete settings, once per Apply")
+    harness.isPiPTransitioning = true
+    precondition(!harness.applyRefreshComparisonConfiguration(current))
+    precondition(harness.observed.count == 3 && Trial.backgroundMode == old.background)
+    harness.isStoppingPiP = true
+    precondition(harness.applyRefreshComparisonConfiguration(current))
+    precondition(harness.observed.last == current && harness.isStoppingPiP)
+    harness.usesIOS15NativeContentRefresh = false
+    precondition(!harness.applyRefreshComparisonConfiguration(old))
+    precondition(harness.observed.count == 4 && Trial.backgroundMode == current.background)
+    print("PASS: only two presets, old content and background combinations remain untouched before Apply")
+    print("PASS: one complete change per apply, startup guarded, save while closing, unsupported route rejected")
 }
+
+final class RefreshComparisonSwitchHarness {
+    var usesIOS15NativeContentRefresh = true
+    var isPiPTransitioning = false
+    var isStoppingPiP = false
+    var observed: [PiPRefreshRequestTrial.Configuration] = []

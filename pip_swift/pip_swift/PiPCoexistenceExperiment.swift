@@ -4,48 +4,131 @@ import ObjectiveC
 
 enum PiPRefreshRequestTrial {
     enum BackgroundMode: String, CaseIterable {
+        #if !PIP_REFRESH_COMPARISON
         case visibilityPaused
+        #endif
         case systemDefault
         case explicit120
+    }
+
+    enum ContentMode: String, CaseIterable {
+        case legacy, fps30, fps60, fps120
+
+        static func selection(legacy: Bool, requests120: Bool, requests60: Bool) -> Self {
+            if legacy { return .legacy }
+            if requests120 { return .fps120 }
+            return requests60 ? .fps60 : .fps30
+        }
+    }
+
+    struct Configuration: Equatable {
+        var background: BackgroundMode
+        var content: ContentMode
+    }
+
+    enum Preset: String, CaseIterable {
+        case version110Fix, version112
+
+        var title: String {
+            switch self {
+            case .version110Fix: return "1.1.0fix"
+            case .version112: return "1.1.2"
+            }
+        }
+
+        static func matching(_ saved: Configuration) -> Self? {
+            allCases.first { $0.configuration == saved }
+        }
+
+        var configuration: Configuration {
+            switch self {
+            case .version110Fix: return Configuration(background: .explicit120, content: .legacy)
+            case .version112: return Configuration(background: .systemDefault, content: .fps30)
+            }
+        }
+
+        // Older betas allowed independent fields. Suggest a preset without writing it until Apply.
+        static func suggested(for configuration: Configuration) -> Self {
+            configuration.background == .explicit120 ? .version110Fix : .version112
+        }
     }
 
     static let backgroundModeKey = "pip.refreshRequestTrial.backgroundMode.beta4"
     static let background120Key = "pip.refreshRequestTrial.background120.v1"
     static let content120Key = "pip.refreshRequestTrial.content120.v1"
     static let content60Key = "pip.refreshRequestTrial.content60.v1"
+    static let legacyContentKey = "pip.refreshRequestTrial.legacyContent.v1"
     static let baselineMigrationKey = "pip.refreshRequestTrial.beta4Defaults.v1"
     static let releaseBaselineMigrationKey = "pip.refreshRequestTrial.release112Defaults.v1"
     static let didChangeNotification = Notification.Name("PiPRefreshRequestTrialChanged")
+    private static var defaultBackgroundMode: BackgroundMode {
+        #if PIP_REFRESH_COMPARISON
+        return .systemDefault
+        #else
+        return .visibilityPaused
+        #endif
+    }
     static var backgroundMode: BackgroundMode {
-        BackgroundMode(rawValue: UserDefaults.standard.string(forKey: backgroundModeKey) ?? "") ?? .visibilityPaused
+        let stored = UserDefaults.standard.string(forKey: backgroundModeKey) ?? ""
+        #if PIP_REFRESH_COMPARISON
+        if stored == "legacyFrameRate" { return .explicit120 }
+        #endif
+        return BackgroundMode(rawValue: stored) ?? defaultBackgroundMode
     }
     static var background120: Bool { backgroundMode == .explicit120 }
     static var content120: Bool { UserDefaults.standard.bool(forKey: content120Key) }
     static var baselineContentFPS: Int { UserDefaults.standard.bool(forKey: content60Key) ? 60 : 30 }
+    static var contentMode: ContentMode {
+        ContentMode.selection(legacy: UserDefaults.standard.bool(forKey: legacyContentKey),
+                              requests120: content120, requests60: baselineContentFPS == 60)
+    }
 
     static func migrateDefaultBaselineIfNeeded(isReleaseBuild: Bool = false) {
         let defaults = UserDefaults.standard
+        #if PIP_REFRESH_COMPARISON
+        let stored = defaults.string(forKey: backgroundModeKey)
+        if stored == "legacyFrameRate" {
+            defaults.set(BackgroundMode.explicit120.rawValue, forKey: backgroundModeKey)
+            defaults.set(true, forKey: background120Key)
+            AppDebugLogger.logRuntime("Comparison background policy migrated from legacyFrameRate to explicit120")
+        } else if stored == "visibilityPaused" {
+            defaults.set(BackgroundMode.systemDefault.rawValue, forKey: backgroundModeKey)
+            AppDebugLogger.logRuntime("Comparison background policy migrated from visibilityPaused to systemDefault")
+        }
+        #endif
         let migrationKey = isReleaseBuild ? releaseBaselineMigrationKey : baselineMigrationKey
         guard !defaults.bool(forKey: migrationKey) else { return }
         defaults.set(false, forKey: background120Key)
         defaults.set(false, forKey: content120Key)
         defaults.set(false, forKey: content60Key)
-        defaults.set(BackgroundMode.visibilityPaused.rawValue, forKey: backgroundModeKey)
+        defaults.set(false, forKey: legacyContentKey)
+        defaults.set(defaultBackgroundMode.rawValue, forKey: backgroundModeKey)
         defaults.set(true, forKey: migrationKey)
         let build = isReleaseBuild ? "Release" : "Beta4"
-        AppDebugLogger.logRuntime("\(build) refresh defaults: backgroundMode=visibilityPaused, content120=false, baselineContentFPS=30; other preferences preserved")
+        AppDebugLogger.logRuntime("\(build) refresh defaults: backgroundMode=\(defaultBackgroundMode.rawValue), content120=false, baselineContentFPS=30; other preferences preserved")
     }
 
     static func shouldPauseBackgroundDriver(eligible: Bool, isBackground: Bool, visibilityPause: Bool) -> Bool {
-        eligible && isBackground && visibilityPause && backgroundMode == .visibilityPaused
+        #if PIP_REFRESH_COMPARISON
+        return false
+        #else
+        return eligible && isBackground && visibilityPause && backgroundMode == .visibilityPaused
+        #endif
     }
 
-    static func select(background: BackgroundMode, contentFPS: Int, content120: Bool = false) {
+    static func select(_ configuration: Configuration) {
+        select(background: configuration.background, contentFPS: configuration.content == .fps60 ? 60 : 30,
+               content120: configuration.content == .fps120, legacyContent: configuration.content == .legacy)
+    }
+
+    static func select(background: BackgroundMode, contentFPS: Int, content120: Bool = false,
+                       legacyContent: Bool = false) {
         let defaults = UserDefaults.standard
         defaults.set(background.rawValue, forKey: backgroundModeKey)
         defaults.set(background == .explicit120, forKey: background120Key)
         defaults.set(contentFPS == 60, forKey: content60Key)
         defaults.set(content120, forKey: content120Key)
+        defaults.set(legacyContent, forKey: legacyContentKey)
         notifyChanged()
     }
 
@@ -65,7 +148,7 @@ enum PiPRefreshRequestTrial {
     }
 
     static var summary: String {
-        "backgroundMode=\(backgroundMode.rawValue), background120=\(background120), content120=\(content120), baselineContentFPS=\(baselineContentFPS); requested policy only, not measured system FPS"
+        "backgroundMode=\(backgroundMode.rawValue), contentMode=\(contentMode.rawValue), background120=\(background120), content120=\(content120), baselineContentFPS=\(baselineContentFPS); requested policy only, not measured system FPS"
     }
 
     static func notifyChanged() {
@@ -77,7 +160,11 @@ enum PiPRefreshRequestTrial {
 enum PiPVisibilityRefreshPolicy {
     static let preferenceKey = "pip.experiment.visibilityRefresh"
     static let pauseContentUpdates = false
+    #if PIP_REFRESH_COMPARISON
+    static let pauseExtraBackgroundDriver = false
+    #else
     static let pauseExtraBackgroundDriver = true
+    #endif
     static var isEnabled: Bool {
         let defaults = UserDefaults.standard
         return defaults.object(forKey: preferenceKey) == nil ? true : defaults.bool(forKey: preferenceKey)
@@ -98,7 +185,7 @@ final class PiPVisibilityObserver {
     }
     private static var associationKey: UInt8 = 0
     private static var installed: [ObjectIdentifier: IMP] = [:]
-    private weak var proxy: NSObject?
+    private(set) weak var proxy: NSObject?
     private var observation: Observation?
 
     @discardableResult
@@ -237,18 +324,20 @@ enum PiPHiddenReferenceControls {
             && supportsMaintainedHiding(systemMajorVersion: systemMajorVersion)
     }
 
-    static func makeNativeController(source: AVPictureInPictureController.ContentSource, systemMajorVersion: Int) -> AVPictureInPictureController? {
+    static func makeNativeController(source: AVPictureInPictureController.ContentSource, systemMajorVersion: Int,
+                                     onRetainedControls: ((NSObject) -> Void)? = nil) -> AVPictureInPictureController? {
         if hidesDuringNativeConstruction(systemMajorVersion: systemMajorVersion) {
-            // Restore released iOS16+ control initialization without installing an early content-type provider.
-            if let styled = makeController(source: source) { return styled }
+            // Keep the same adapter hidden through startup without installing an early content-type provider.
+            if let styled = makeController(source: source, onRetainedControls: onRetainedControls) { return styled }
             AppDebugLogger.logCritical("PiP construction styling unavailable; using native controller")
         }
         return AVPictureInPictureController(contentSource: source)
     }
 
-    static func makeController(source: AVPictureInPictureController.ContentSource) -> AVPictureInPictureController? {
+    static func makeController(source: AVPictureInPictureController.ContentSource,
+                               onRetainedControls: ((NSObject) -> Void)? = nil) -> AVPictureInPictureController? {
         guard let adapterClass = NSClassFromString("AVPictureInPicturePlatformAdapter") else { return nil }
-        return withPolicy(adapterClass: adapterClass, make: {
+        return withPolicy(adapterClass: adapterClass, onRetainedControls: onRetainedControls, make: {
             AVPictureInPictureController(contentSource: source)
         }, adapter: { controller in
             guard let cls = object_getClass(controller),
@@ -258,7 +347,8 @@ enum PiPHiddenReferenceControls {
         })
     }
 
-    static func withPolicy<T>(adapterClass: AnyClass, make: () -> T, adapter: (T) -> NSObject?) -> T? {
+    static func withPolicy<T>(adapterClass: AnyClass, onRetainedControls: ((NSObject) -> Void)? = nil,
+                              make: () -> T, adapter: (T) -> NSObject?) -> T? {
         precondition(Thread.isMainThread)
         guard construction == nil, install(adapterClass: adapterClass) else {
             AppDebugLogger.logCritical("Hidden reference controls unavailable: unsupported signature or nested construction; startup canceled")
@@ -273,8 +363,12 @@ enum PiPHiddenReferenceControls {
             AppDebugLogger.logCritical("Hidden reference controls NOT applied: no matching adapter captured during construction; startup canceled")
             return nil
         }
-        clear(adapter: captured)
-        AppDebugLogger.logCritical("Hidden reference controls applied DURING construction: _proxyControlsStyle=5, hits=\(context.hits); override RELEASED after construction; native content type unchanged by controls policy; animation/controls require device validation")
+        if let onRetainedControls {
+            onRetainedControls(captured)
+        } else {
+            clear(adapter: captured)
+        }
+        AppDebugLogger.logCritical("Hidden reference controls applied DURING construction: _proxyControlsStyle=5, hits=\(context.hits), retainedThroughStart=\(onRetainedControls != nil); native content type unchanged; on-screen controls require device validation")
         return value
     }
 
@@ -413,14 +507,11 @@ final class PiPHiddenReferenceRenderView: UIView {
     var onClockFrame: ((CADisplayLink) -> Void)?
     var onClockVisibilityChange: ((Bool) -> Void)?
     private var showsClock = false
-    private var isTextScrollingEnabled = true
     private var contentHeight: CGFloat = 44
     private var clockAppearanceHeight: CGFloat?
     private var clockAppearanceVisible = false
     private var displayLink: CADisplayLink?
     private var preservesMinimumSurface = false
-    private var phase: CGFloat = 0
-    private var previousTimestamp: CFTimeInterval?
     private var lastLoggedAt: CFTimeInterval = 0
     private var tickCount = 0
 
@@ -452,10 +543,6 @@ final class PiPHiddenReferenceRenderView: UIView {
         textView.text = text
     }
 
-    func setTextScrollingEnabled(_ enabled: Bool) {
-        isTextScrollingEnabled = enabled
-    }
-
     func setClockMode(_ enabled: Bool, isHidden: Bool, height: CGFloat) {
         contentHeight = height
         let visible = enabled && !isHidden
@@ -477,7 +564,6 @@ final class PiPHiddenReferenceRenderView: UIView {
         if !shouldAnimate {
             stop()
         } else if displayLink == nil {
-            previousTimestamp = nil
             tickCount = 0
             lastLoggedAt = 0
             let link = CADisplayLink(target: target, selector: #selector(Target.tick(_:)))
@@ -490,7 +576,6 @@ final class PiPHiddenReferenceRenderView: UIView {
     func stop() {
         displayLink?.invalidate()
         displayLink = nil
-        previousTimestamp = nil
     }
 
     override func layoutSubviews() {
@@ -505,40 +590,32 @@ final class PiPHiddenReferenceRenderView: UIView {
         if clockAppearanceHeight != contentHeight || clockAppearanceVisible != showsClock {
             clockAppearanceHeight = contentHeight
             clockAppearanceVisible = showsClock
-            clockOverlay.configure(height: contentHeight, hidden: !showsClock, showsFPS: false)
+            clockOverlay.configure(height: contentHeight, hidden: !showsClock)
         }
         CATransaction.commit()
     }
 
     private func tick(_ link: CADisplayLink) {
-        if !showsClock, isTextScrollingEnabled, let previousTimestamp {
-            phase = (phase + CGFloat(min(0.1, link.timestamp - previousTimestamp) / 2.4))
-                .truncatingRemainder(dividingBy: 1)
-        }
-        previousTimestamp = link.timestamp
         setNeedsLayout()
         layoutIfNeeded()
         if showsClock {
             onClockFrame?(link)
             // Keep content rendering on the existing link, without a second clock/FPS driver.
             clockOverlay.layer.setNeedsDisplay()
-        } else if isTextScrollingEnabled {
-            let maxOffset = max(0, textView.contentSize.height - textView.bounds.height)
-            textView.setContentOffset(CGPoint(x: 0, y: maxOffset * phase), animated: false)
         } else {
             // Freeze visible text without stopping the content-update link.
             textView.setNeedsDisplay()
         }
         tickCount += 1
         if lastLoggedAt == 0 || link.timestamp - lastLoggedAt >= 10 {
-            AppDebugLogger.log("Hidden reference render probe: mode=\(showsClock ? "clock" : "text"), textScrolling=\(isTextScrollingEnabled), ticks=\(tickCount), host=\(bounds.size), surface=\(surface.bounds.size), attached=\(window != nil); \(PiPHiddenReferenceOptions.summary); callbacks do not prove rendered frames or global 120Hz")
+            AppDebugLogger.log("Hidden reference render probe: mode=\(showsClock ? "clock" : "text"), ticks=\(tickCount), host=\(bounds.size), surface=\(surface.bounds.size), attached=\(window != nil); \(PiPHiddenReferenceOptions.summary); callbacks do not prove rendered frames or global 120Hz")
             lastLoggedAt = link.timestamp
             tickCount = 0
         }
     }
 
     var diagnosticSummary: String {
-        "mode=\(showsClock ? "clock" : "text"), textScrolling=\(isTextScrollingEnabled), contentPreferredFPS=\(displayLink?.preferredFramesPerSecond ?? 0), clockContentHeight=\(contentHeight), host=\(bounds.size), surface=\(surface.bounds.size), animating=\(displayLink != nil), attached=\(window != nil)"
+        "mode=\(showsClock ? "clock" : "text"), contentPreferredFPS=\(displayLink?.preferredFramesPerSecond ?? 0), clockContentHeight=\(contentHeight), host=\(bounds.size), surface=\(surface.bounds.size), animating=\(displayLink != nil), attached=\(window != nil)"
     }
 
     deinit { displayLink?.invalidate() }
@@ -950,6 +1027,11 @@ final class PiPCoexistenceExperiment {
         mutationID = attempt
         transitionStage = "updater-invoked"
         checkpoint("post-start submission BEFORE")
+        if #available(iOS 16.0, *), let controller = preparationController {
+            let outer = Self.controlsStyle(of: controller).map(String.init) ?? "unknown"
+            let inner = Self.controlsStyle(of: proxy).map(String.init) ?? "unknown"
+            AppDebugLogger.logCritical("PiP controls before coexistence: traceSession=\(configuration.traceID), attempt=\(transitionAttemptCount), outer=\(outer), proxy=\(inner), type=\(lastLocalReadback.map(String.init) ?? "unknown"); read only, on-screen visibility unknown")
+        }
         let mutation: StateMutation = { [weak self, weak adapter] currentState in
             guard Thread.isMainThread, let self, self.installationID == token, self.mutationID == attempt,
                   self.shouldContinueExperiment, isStillActive(), let adapter,
@@ -1014,6 +1096,26 @@ final class PiPCoexistenceExperiment {
         return true
     }
 
+    func trackRetainedControlsAdapter(_ candidate: NSObject) {
+        guard maintainedControlsAdapter !== candidate else { return }
+        clearMaintainedControls()
+        maintainedControlsAdapter = candidate
+    }
+
+    @discardableResult
+    func prepareControlsBeforeNativeStart(controller: AVPictureInPictureController, systemMajorVersion: Int) -> Bool {
+        guard Thread.isMainThread,
+              PiPHiddenReferenceControls.hidesDuringNativeConstruction(systemMajorVersion: systemMajorVersion),
+              !controller.isPictureInPictureActive,
+              let candidate = Self.object(controller, selector: "platformAdapter") else { return false }
+        if maintainedControlsAdapter === candidate { return true }
+        guard PiPHiddenReferenceControls.maintainHidden(adapter: candidate) else { return false }
+        trackRetainedControlsAdapter(candidate)
+        // Do not access the lazy proxy before the system starts PiP.
+        AppDebugLogger.logCritical("PiP controls hiding prepared BEFORE native start: adapter scoped; no proxy or playback-state write")
+        return true
+    }
+
     func maintainControlsHidden(controller: AVPictureInPictureController, systemMajorVersion: Int, resubmitAfterTransition: Bool = false) -> Bool {
         guard Thread.isMainThread,
               PiPHiddenReferenceControls.supportsMaintainedHiding(systemMajorVersion: systemMajorVersion),
@@ -1029,12 +1131,9 @@ final class PiPCoexistenceExperiment {
             AppDebugLogger.logCritical("PiP proxy controls hiding skipped: unsupported setter signature; native controller unchanged")
             return false
         }
-        if let previous = maintainedControlsAdapter, previous !== candidate {
-            PiPHiddenReferenceControls.clear(adapter: previous)
-        }
         let applied = PiPHiddenReferenceControls.maintainHidden(adapter: candidate)
         guard applied else { return false }
-        maintainedControlsAdapter = candidate
+        trackRetainedControlsAdapter(candidate)
         let getterIMP = unsafeBitCast(method_getImplementation(getter), to: IntegerGetter.self)
         let getterSelector = NSSelectorFromString("controlsStyle")
         let before = getterIMP(candidateProxy, getterSelector)
@@ -1063,11 +1162,11 @@ final class PiPCoexistenceExperiment {
         return true
     }
 
-    static func controlsStyle(of controller: AVPictureInPictureController) -> Int? {
+    static func controlsStyle(of owner: NSObject) -> Int? {
         let selector = NSSelectorFromString("controlsStyle")
-        guard let type = object_getClass(controller),
+        guard let type = object_getClass(owner),
               let getter = method(type, selector: selector, result: "q") else { return nil }
-        return unsafeBitCast(method_getImplementation(getter), to: IntegerGetter.self)(controller, selector)
+        return unsafeBitCast(method_getImplementation(getter), to: IntegerGetter.self)(owner, selector)
     }
 
     func cancelPendingTransition() {
@@ -1124,7 +1223,7 @@ final class PiPCoexistenceExperiment {
         return unsafeBitCast(method_getImplementation(method), to: ObjectGetter.self)(owner, selector)?.takeUnretainedValue() as? NSObject
     }
 
-    private static func contentType(of proxy: NSObject) -> Int? {
+    static func contentType(of proxy: NSObject) -> Int? {
         guard let state = object(proxy, selector: "playbackState"), let type = object_getClass(state),
               let getter = method(type, selector: NSSelectorFromString("contentType"), result: "q") else { return nil }
         return unsafeBitCast(method_getImplementation(getter), to: IntegerGetter.self)(state, NSSelectorFromString("contentType"))

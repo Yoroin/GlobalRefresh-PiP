@@ -15,13 +15,19 @@ awk '/^enum PiPRefreshRequestTrial / { copy=1 }
      copy { print }
      copy && /^}/ { exit }' "$ROOT/pip_swift/pip_swift/PiPCoexistenceExperiment.swift" >> "$TEMP/production.swift"
 cat "$ROOT/tests/ios15_native_content_refresh.swift" >> "$TEMP/production.swift"
-for method in updateNativeContentRefresh stopNativeContentRefresh updateNativeContent; do
+sed -n '/^    var isRefreshRequestTrialEligible: Bool {/,/^    }/p' "$SOURCE" >> "$TEMP/production.swift"
+sed -n '/^    @objc private func handleRefreshRequestTrialChanged()/,/^    }/p' "$SOURCE" |
+    sed 's/@objc private func/func/' >> "$TEMP/production.swift"
+for method in updateNativeContentRefresh stopNativeContentRefresh updateNativeContent applyRefreshComparisonConfiguration; do
     awk -v name="$method" '
         $0 ~ "^    private func " name "\\(" { copy=1; sub("private func", "func") }
         copy { print }
         copy && /^    }/ { exit }
     ' "$SOURCE" >> "$TEMP/production.swift"
 done
+sed -n '/^    private var canObserveClock: Bool {/,/^    }/p' "$SOURCE" >> "$TEMP/production.swift"
+sed -n '/^    func observeRefreshDriver(/,/^    private func updateNativeContentRefresh()/ { /updateNativeContentRefresh()/!p; }' "$SOURCE" >> "$TEMP/production.swift"
+rg -Fq 'floatingWindowController?.observeRefreshDriver(refreshDisplayLink)' "$ROOT/pip_swift/pip_swift/MainTabBarController.swift"
 printf '}\n' >> "$TEMP/production.swift"
 printf '\nNativeContentTests.run()\n' >> "$TEMP/production.swift"
 xcrun swiftc "$TEMP/production.swift" -o "$TEMP/test"

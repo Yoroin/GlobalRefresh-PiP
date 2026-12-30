@@ -66,7 +66,7 @@ final class UITextView: UIView {
 }
 
 final class ClockOverlayView: UIView {
-    func configure(height: CGFloat, hidden: Bool, showsFPS: Bool) {}
+    func configure(height: CGFloat, hidden: Bool) {}
 }
 
 final class CADisplayLink: NSObject {
@@ -108,26 +108,15 @@ struct TextScrollingTests {
         let link = CADisplayLink.lastCreated!
         link.step(1)
         link.step(1.05)
-        precondition(text.contentOffset.y > 0)
-
-        view.setTextScrollingEnabled(false)
-        let offset = text.contentOffset
+        precondition(text.contentOffset.y == 0)
         let writes = text.offsetWrites
         for frame in 1...120 { link.step(1.05 + Double(frame) / 60) }
-        precondition(text.contentOffset == offset && text.offsetWrites == writes)
-        precondition(text.redrawRequests == 120)
+        precondition(text.contentOffset.y == 0 && text.offsetWrites == writes)
+        precondition(text.redrawRequests == 122)
         precondition(!link.invalidated && CADisplayLink.creations == 1)
-        precondition(view.diagnosticSummary.contains("textScrolling=false"))
-
-        view.setTextScrollingEnabled(true)
-        link.step(3.05 + 1.0 / 60)
-        let expectedDelta = (text.contentSize.height - text.bounds.height) / 2.4 / 60
-        precondition(abs(text.contentOffset.y - offset.y - expectedDelta) < 0.001)
-        precondition(CADisplayLink.creations == 1)
 
         var clockFrames = 0
         view.onClockFrame = { _ in clockFrames += 1 }
-        view.setTextScrollingEnabled(false)
         view.setClockMode(true, isHidden: false, height: 44)
         link.step(3.1)
         precondition(clockFrames == 1 && text.isHidden && !view.clockOverlay.isHidden)
@@ -144,6 +133,6 @@ struct TextScrollingTests {
         precondition(text.contentOffset == frozen)
         view.configure(isActive: false)
         precondition(nextLink.invalidated)
-        print("PASS: production renderer freezes/resumes text without jumps, retains one update link, respects clock mode and persisted disabled startup")
+        print("PASS: production renderer keeps static text and clock on the same update link")
     }
 }
