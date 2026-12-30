@@ -1,11 +1,15 @@
 import Foundation
 
 enum PiPShortcutAction: String {
-    case startFloatingWindow, hideFloatingWindow, startAndHideFloatingWindow
+    case startFloatingWindow, hideFloatingWindow, startAndHideFloatingWindow, toggleHiddenWindow
 }
 enum AppDebugLogger {
+    static func logRuntime(_ message: String) {}
     static func log(_ message: String) {}
     static func logCritical(_ message: String) {}
+}
+enum PiPWidgetPublisher {
+    static func publish(_ start: Date?) {}
 }
 enum L10n {
     static func text(_ chinese: String, _ english: String) -> String { english }
@@ -20,6 +24,8 @@ final class ContentStub {
     var preferredContentSize = CGSize(width: 0, height: 0)
 }
 final class ShortcutHideHarness {
+    var retirementReason: String?
+    func retireNativeController(reason: String) { retirementReason = reason }
     func deferBackingVideoStartIfNeeded(resume: @escaping () -> Void) -> Bool { false }
     var pipController: PiPStub? = PiPStub()
     var isHiddenReferenceRequested = false
@@ -28,6 +34,13 @@ final class ShortcutHideHarness {
     var wantsPiPActive = false
     var isPiPActiveForUI = true
     var shouldHidePiPAfterShortcutStart = false
+    var heightBeforeQuickHide: CGFloat?
+    var isStoppingPiP = false
+    var shortcutRetryPreservesMinimumHeight = false
+    var toggleCount = 0
+    var heightAtPrepare: CGFloat?
+    func publishCurrentWidget() {}
+    func togglePiP() { toggleCount += 1 }
     var shouldStopPiPAfterCurrentTransition = false
     var needsHiddenReferenceInfrastructureRefresh = false
     var shouldUsePlayerLayerPiPCompatibility = false
@@ -37,6 +50,10 @@ final class ShortcutHideHarness {
     var pipStartTimeoutWorkItem: DispatchWorkItem?
     var videoCallContentController: ContentStub? = ContentStub()
     var pipHeight: CGFloat = 44
+    var remembersPiPHeight = true
+    let userDefaultsPiPHeightKey = UUID().uuidString
+    let videoCallHeightKey = UUID().uuidString
+    func clampedHeight(_ value: CGFloat) -> CGFloat { max(currentMinimumPiPHeight, min(220, value)) }
     var clampedPiPHeight: CGFloat { pipHeight }
     let compactPiPHeight: CGFloat = 44
     var currentMinimumPiPHeight: CGFloat { shouldUsePlayerLayerPiPCompatibility ? 1 : 0.1 }
@@ -57,9 +74,10 @@ final class ShortcutHideHarness {
     func formattedHeight(_ height: CGFloat) -> String { "\(height)pt" }
     func cancelDelayedPiPHideCountdown(reason: String) {}
     func showMessage(_ message: String) { messages += 1 }
-    func commitPiPHeight(_ height: CGFloat) {
+    func commitPiPHeight(_ height: CGFloat, remember: Bool = true) {
         commits.append(height)
         pipHeight = height
+        if remember && heightBeforeQuickHide != nil { saveCurrentPiPHeightPreference() }
         videoCallContentController?.preferredContentSize = currentPiPSize
     }
     func applyPlayerLayerMinimumHeightImmediately(reason: String) { commitPiPHeight(1) }
@@ -68,27 +86,105 @@ final class ShortcutHideHarness {
     func configureRunningText() {}
     func updateHomeView() {}
     func finishPiPTransition() { isPiPTransitioning = false }
-    func startPiPSmoothly() { smoothStarts += 1 }
+    var legacyRetryHeight: CGFloat?
+    var preservedMinimum = false
+    func startPiPSmoothly(preservingMinimumHeight: Bool = false) {
+        preservedMinimum = preservingMinimumHeight
+        smoothStarts += 1
+    }
+    func startPiPAndHideFromHome() { startPiPFromShortcut(shouldHideAfterStart: true) }
     func promotePlayerLayerMinimumHeightForNormalStartIfNeeded(reason: String) {
         promotions += 1
         if shouldUsePlayerLayerPiPCompatibility { pipHeight = 44 }
     }
     func resetPiPControlsStyleExperimentForNewStartIfNeeded(reason: String) { styleResets += 1 }
-    func preparePiPInfrastructureIfNeeded() -> Bool { preparationSucceeds }
+    func preparePiPInfrastructureIfNeeded() -> Bool {
+        heightAtPrepare = clampedPiPHeight
+        if preparationSucceeds { pipController = PiPStub() }
+        return preparationSucceeds
+    }
     func cancelShortcutPiPStartRetry() { retryCancellations += 1 }
     func recoverStalePiPTransitionIfNeeded(reason: String) {}
-    func prepareShortcutPiPStartRetryIfNeeded() {}
+    func prepareShortcutPiPStartRetryIfNeeded(preservingMinimumHeight: Bool = false) {
+        shortcutRetryPreservesMinimumHeight = preservingMinimumHeight
+    }
     func updatePiPAutomaticStartPolicy() {}
 }
 
 @main
 struct ShortcutHideTests {
     static func main() {
+        let normal = ShortcutHideHarness()
+        let toggle = ShortcutHideHarness()
+        toggle.pipHeight = 68
+        toggle.pipController = nil
+        precondition(toggle.toggleFromControlLink() && toggle.heightAtPrepare == 0.1)
+        toggle.pipController!.isPictureInPictureActive = true
+        precondition(toggle.toggleFromControlLink() && toggle.toggleCount == 1)
+        toggle.pipController!.isPictureInPictureActive = false
+        toggle.restoreQuickHideHeight()
+        precondition(toggle.pipHeight == 68)
+        toggle.isStoppingPiP = true
+        precondition(!toggle.toggleFromControlLink() && toggle.toggleCount == 1)
+        for height: CGFloat in [0.1, 1, 44, 83] {
+            let window = ShortcutHideHarness()
+            window.pipHeight = height
+            window.saveCurrentPiPHeightPreference()
+            defer {
+                UserDefaults.standard.removeObject(forKey: window.userDefaultsPiPHeightKey)
+                UserDefaults.standard.removeObject(forKey: window.videoCallHeightKey)
+            }
+            window.pipController = nil
+            precondition(window.applyControlRequest(true))
+            precondition(window.heightAtPrepare == 0.1 && window.preservedMinimum && window.toggleCount == 0)
+            precondition(!window.retryLegacyPiPStartIfNeeded(reason: "no visible retry for hidden widget"))
+            window.pipController!.isPictureInPictureActive = true
+            window.hidePiPAfterShortcutStartIfNeeded()
+            precondition(window.commits == [0.1], "No second resize on didStart")
+            precondition(window.applyControlRequest(true) && window.smoothStarts == 1)
+            precondition(window.applyControlRequest(false) && window.toggleCount == 1)
+            window.restoreQuickHideHeight()
+            precondition(window.pipHeight == height && window.heightBeforeQuickHide == nil)
+            precondition(UserDefaults.standard.double(forKey: window.userDefaultsPiPHeightKey) == Double(height))
+            precondition(UserDefaults.standard.double(forKey: window.videoCallHeightKey) == Double(height))
+        }
+        let failedQuick = ShortcutHideHarness()
+        failedQuick.pipController = nil
+        failedQuick.preparationSucceeds = false
+        failedQuick.startQuickHiddenPiP()
+        precondition(failedQuick.heightBeforeQuickHide == nil && failedQuick.pipHeight == 44)
+        let native = ShortcutHideHarness()
+        native.isHiddenReferenceRequested = true
+        precondition(native.applyControlRequest(true) && native.directStarts == 1)
+        let compatibility = ShortcutHideHarness()
+        compatibility.shouldUsePlayerLayerPiPCompatibility = true
+        precondition(compatibility.applyControlRequest(true) && !compatibility.preservedMinimum)
+        compatibility.pipController!.isPictureInPictureActive = true
+        compatibility.hidePiPAfterShortcutStartIfNeeded()
+        precondition(compatibility.commits == [1])
+        print("PASS: Control Center and hidden widgets start directly, keep normal height and isolate PlayerLayer")
+        let key = normal.userDefaultsPiPHeightKey
+        defer { UserDefaults.standard.removeObject(forKey: key) }
+        for height in [0.1, 1.0, 44.0, 76.0] {
+            UserDefaults.standard.set(height, forKey: key)
+            normal.applyNormalStartHeightIfNeeded()
+            precondition(normal.pipHeight == CGFloat(height))
+            precondition(normal.videoCallContentController?.preferredContentSize.height == CGFloat(height))
+        }
+        normal.remembersPiPHeight = false
+        normal.applyNormalStartHeightIfNeeded()
+        precondition(normal.pipHeight == 44 && UserDefaults.standard.double(forKey: key) == 76)
+        normal.shouldUsePlayerLayerPiPCompatibility = true
+        normal.remembersPiPHeight = true
+        normal.pipHeight = 22
+        normal.applyNormalStartHeightIfNeeded()
+        precondition(normal.pipHeight == 22)
         precondition(PiPShortcutInstallLinks.installableActions == [.startAndHideFloatingWindow])
         precondition(PiPShortcutInstallLinks.fallbackURLString(for: .startAndHideFloatingWindow) == "globalrefresh://startandhide")
         precondition(PiPShortcutInstallLinks.iCloudURL(for: .startAndHideFloatingWindow)?.lastPathComponent == "5101796358454ce8a5fadc0c41cf51c7")
         for (url, expected) in [
             ("globalrefresh://startandhide", PiPShortcutAction.startAndHideFloatingWindow),
+            ("globalrefresh://togglehidden", .toggleHiddenWindow),
             ("globalrefresh://hide", .hideFloatingWindow),
             ("globalrefresh://start", .startFloatingWindow),
             ("globalrefresh://shortcut?intent=startAndHideFloatingWindow", .startAndHideFloatingWindow)
@@ -99,6 +195,7 @@ struct ShortcutHideTests {
             precondition(ShortcutURLParser.action(from: URL(string: url)!) == .startAndHideFloatingWindow)
         }
         for url in ["globalrefresh://start/hide", "globalrefresh://start?action=hide",
+                    "globalrefresh://togglehidden?intent=start", "globalrefresh://shortcut?action=togglehidden",
                     "globalrefresh://shortcut?action=start&intent=hide", "globalrefresh://hide#label",
                     "globalrefresh://shortcut?unknown=hide", "globalrefresh://other/start"] {
             precondition(ShortcutURLParser.action(from: URL(string: url)!) == nil, url)
@@ -138,6 +235,7 @@ struct ShortcutHideTests {
         retry.shouldHidePiPAfterShortcutStart = true
         retry.wantsPiPActive = true
         precondition(retry.retryLegacyPiPStartIfNeeded(reason: "simulated iOS17 startup failure"))
+        precondition(retry.retirementReason == "legacy retry")
         precondition(retry.pipHeight == 44 && retry.shouldHidePiPAfterShortcutStart)
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         precondition(retry.smoothStarts == 1)
@@ -154,7 +252,11 @@ struct ShortcutHideTests {
 
         let inactive = ShortcutHideHarness()
         inactive.hidePiPFromShortcut()
-        precondition(inactive.commits.isEmpty && inactive.messages == 1)
+        precondition(inactive.commits == [0.1] && inactive.messages == 0 && inactive.preservedMinimum)
+        let player = ShortcutHideHarness()
+        player.shouldUsePlayerLayerPiPCompatibility = true
+        player.hidePiPFromShortcut()
+        precondition(player.commits.isEmpty && player.messages == 1)
         let stopping = ShortcutHideHarness()
         stopping.isPiPTransitioning = true
         stopping.hidePiPFromShortcut()
@@ -175,6 +277,7 @@ struct ShortcutHideTests {
 
         let missingController = ShortcutHideHarness()
         missingController.pipController = nil
+        missingController.preparationSucceeds = false
         missingController.shouldHidePiPAfterShortcutStart = true
         missingController.startPiPFromShortcut(shouldHideAfterStart: true)
         precondition(!missingController.shouldHidePiPAfterShortcutStart && missingController.retryCancellations == 1)

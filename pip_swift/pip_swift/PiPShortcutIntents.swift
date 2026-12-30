@@ -10,6 +10,7 @@ enum PiPShortcutAction: String {
     case startFloatingWindow
     case hideFloatingWindow
     case startAndHideFloatingWindow
+    case toggleHiddenWindow
 }
 
 enum PiPShortcutFeatureAccess {
@@ -51,6 +52,13 @@ enum PiPShortcutInstallLinks {
 
     static let primaryScheme = "globalrefresh"
 
+    static var hasRegisteredScheme: Bool {
+        let types = Bundle.main.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]] ?? []
+        return types.contains {
+            ($0["CFBundleURLSchemes"] as? [String] ?? []).contains { $0.lowercased() == primaryScheme }
+        }
+    }
+
     static var installableActions: [PiPShortcutAction] {
         [.startAndHideFloatingWindow]
     }
@@ -72,6 +80,8 @@ enum PiPShortcutInstallLinks {
             value = hideICloudLink
         case .startAndHideFloatingWindow:
             value = startAndHideICloudLink
+        case .toggleHiddenWindow:
+            return nil
         }
 
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -87,6 +97,8 @@ enum PiPShortcutInstallLinks {
             return "hide"
         case .startAndHideFloatingWindow:
             return "startandhide"
+        case .toggleHiddenWindow:
+            return "togglehidden"
         }
     }
 }
@@ -168,7 +180,8 @@ enum PiPShortcutActionCenter {
         }
 
         let age = Date().timeIntervalSince1970 - timestamp
-        guard age >= 0, age <= pendingActionMaximumAge else {
+        let maximumAge = rawValue == PiPShortcutAction.toggleHiddenWindow.rawValue ? 5 : pendingActionMaximumAge
+        guard age >= 0, age <= maximumAge else {
             discardPendingAction(defaults: defaults, reason: "expired age=\(String(format: "%.1f", age))s", shouldRemove: shouldRemoveExpired)
             return nil
         }
@@ -217,6 +230,9 @@ enum PiPShortcutActionCenter {
         } else {
             guard route.count == 1 else { return nil }
             token = route[0]
+        }
+        if url.absoluteString.lowercased() == PiPShortcutInstallLinks.fallbackURLString(for: .toggleHiddenWindow) {
+            return .toggleHiddenWindow
         }
         switch normalizedActionToken(token) {
             case "start", "open", "enable", "openfloatingwindow", "startfloatingwindow":

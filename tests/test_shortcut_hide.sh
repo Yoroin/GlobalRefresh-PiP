@@ -5,6 +5,15 @@ TEMP="$(mktemp -d /tmp/pip-shortcut-hide.XXXXXX)"
 trap 'rm -rf "$TEMP"' EXIT
 SOURCE="$ROOT/pip_swift/pip_swift/ViewController.swift"
 printf 'import Foundation\nextension ShortcutHideHarness {\n' > "$TEMP/hide.swift"
+awk '/^    func applyControlRequest\(/ { copy=1 }
+     /^    private func beginPiPRuntimeSession\(/ { exit }
+     copy { sub(/private func/, "func"); print }' "$SOURCE" >> "$TEMP/hide.swift"
+awk '/^    private func saveCurrentPiPHeightPreference\(/ { copy=1 }
+     copy { sub(/private func/, "func"); print }
+     copy && /^    }$/ { exit }' "$SOURCE" >> "$TEMP/hide.swift"
+awk '/^    private func applyNormalStartHeightIfNeeded\(/ { copy=1 }
+     copy { sub(/private func/, "func"); print }
+     copy && /^    }$/ { exit }' "$SOURCE" >> "$TEMP/hide.swift"
 awk '/^    private func applyOneTapMinimumHeight\(/ { copy=1 }
      /^    private func startPiPFromShortcut\(/ { copy=0 }
      copy { sub(/private func/, "func"); print }' "$SOURCE" >> "$TEMP/hide.swift"

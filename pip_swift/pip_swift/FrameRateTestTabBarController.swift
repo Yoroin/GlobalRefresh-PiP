@@ -23,7 +23,7 @@ enum DemoFrameRatePreference {
                 let target = Float(min(targetFrameRate, UIScreen.main.maximumFramesPerSecond))
                 displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: target, maximum: target, preferred: target)
             } else {
-                // Match the released OFF policy without changing the PiP preference.
+                // This cap belongs only to foreground pages, never the PiP observer.
                 let target = min(targetFrameRate, min(80, UIScreen.main.maximumFramesPerSecond))
                 displayLink.preferredFrameRateRange = CAFrameRateRange(
                     minimum: Float(min(minimumFrameRateWhenDisabled ?? target, target)),
@@ -484,7 +484,7 @@ struct RootFrameRateTestView: View {
             VStack(alignment: .leading, spacing: 0) {
                 PageHeaderTitle(title: L10n.frameRateDemo)
 
-                Text(L10n.text("上下滑动体验80Hz与120Hz的区别，开关仅改变App前台页面的刷新请求，不影响后台悬浮窗。", "Scroll to compare 80 Hz and 120 Hz. The switch changes foreground app refresh requests only, not background PiP."))
+                Text(L10n.text("上下滑动对比 80Hz 与 120Hz。悬浮窗显示的是系统回调频率，不是其他 App 的实际帧率。", "Scroll to compare 80 Hz and 120 Hz. PiP shows the system callback rate, not another app’s FPS."))
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(Color(UIColor.secondaryLabel))
                     .fixedSize(horizontal: false, vertical: true)
@@ -495,11 +495,12 @@ struct RootFrameRateTestView: View {
                 VStack(spacing: 14) {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(L10n.text("App内120Hz", "In-app 120 Hz"))
+                            Text(L10n.text("强制120", "Force 120 Hz"))
                                 .font(.system(size: 17, weight: .bold))
                                 .foregroundColor(Color(UIColor.label))
 
-                            Text(L10n.text("关闭后按旧正式版请求最高80Hz，仅影响App前台页面；悬浮窗不受影响", "Off requests up to 80 Hz as in earlier releases, affecting foreground app pages only; PiP is unchanged."))
+                            Text(L10n.text("关闭本开关后，悬浮窗将失去维持120的能力，可以用于检测其他app的档位是否锁80", "When off, PiP no longer tries to sustain 120 Hz. Use it to check whether other apps appear capped at 80 Hz."))
+                                .fixedSize(horizontal: false, vertical: true)
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundColor(Color(UIColor.secondaryLabel))
                         }
@@ -548,7 +549,7 @@ struct RootFrameRateTestView: View {
         Binding(
             get: { isHighRefreshEnabled },
             set: { newValue in
-                DiagnosticsRuntimeState.recordUserAction(newValue ? "App前台120Hz请求开启" : "App前台120Hz请求关闭")
+                DiagnosticsRuntimeState.recordUserAction(newValue ? "强制120开启" : "强制120关闭，前台最高80Hz，悬浮窗仅检测")
                 DemoFrameRatePreference.setEnabled(newValue)
                 isHighRefreshEnabled = newValue
             }
@@ -685,7 +686,7 @@ private struct FrameCadenceComparisonCard: View {
             .foregroundColor(Color(UIColor.secondaryLabel))
             .fixedSize(horizontal: false, vertical: true)
 
-            TimelineView(.animation(minimumInterval: 1.0 / 120.0, paused: false)) { context in
+            TimelineView(.animation(minimumInterval: 1.0 / (isHighRefreshEnabled ? 120.0 : 80.0), paused: false)) { context in
                 VStack(spacing: 12) {
                     cadenceLane(label: "80Hz", sampleRate: 80, date: context.date)
                     cadenceLane(label: isHighRefreshEnabled ? "120Hz" : "80Hz", sampleRate: isHighRefreshEnabled ? 120 : 80, date: context.date)

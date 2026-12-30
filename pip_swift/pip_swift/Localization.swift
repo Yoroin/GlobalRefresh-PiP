@@ -103,6 +103,8 @@ enum L10n {
     static var appName: String { text("全局高刷", "Global Refresh") }
     static var floatingWindow: String { text("悬浮窗", "Floating") }
     static var frameRateDemo: String { text("帧率演示", "Frame Rate") }
+    static var refreshStrategy: String { text("刷新策略", "Refresh Strategy") }
+    static var systemDefault: String { text("系统默认", "System default") }
     static var version: String { text("版本", "Version") }
     static var home: String { text("首页", "Home") }
     static var about: String { text("关于", "About") }

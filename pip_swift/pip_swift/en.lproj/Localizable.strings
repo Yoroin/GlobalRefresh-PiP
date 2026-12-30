@@ -53,3 +53,9 @@
 "${applicationName} shrink floating window" = "${applicationName} shrink floating window";
 "${applicationName} stop floating window" = "${applicationName} stop floating window";
 "${applicationName} close floating window" = "${applicationName} close floating window";
+"开启灵动岛" = "Start Dynamic Island";
+"刷新灵动岛" = "Refresh Dynamic Island";
+"关闭灵动岛" = "Stop Dynamic Island";
+"按当前显示设置开启灵动岛，不启动悬浮窗。" = "Start the Dynamic Island with the current display settings without opening the floating window.";
+"更新灵动岛数据，未开启时自动开启。" = "Update the Dynamic Island or start it if it is not running.";
+"结束当前灵动岛，不关闭悬浮窗。" = "End the current Dynamic Island activity without closing the floating window.";

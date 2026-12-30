@@ -82,11 +82,8 @@ struct PageRefreshIsolationTests {
                 UIApplication.shared.applicationState = .active
                 let foreground = CADisplayLink()
                 ForegroundRefreshHarness.configureRefreshDriver(foreground)
-                let target = Float(min(maximum, 120))
-                let offTarget = Float(min(maximum, 80))
-                let expected = enabled
-                    ? CAFrameRateRange(minimum: target, maximum: target, preferred: target)
-                    : CAFrameRateRange(minimum: offTarget, maximum: offTarget, preferred: offTarget)
+                let target = Float(min(maximum, enabled ? 120 : 80))
+                let expected = CAFrameRateRange(minimum: target, maximum: target, preferred: target)
                 precondition(foreground.preferredFrameRateRange == expected)
                 UIApplication.shared.applicationState = .background
                 let background = CADisplayLink()
@@ -118,8 +115,9 @@ struct PageRefreshIsolationTests {
             Legacy109Main.configureRefreshDriver(old109)
             let old110Fix = CADisplayLink()
             Legacy110FixMain.configureRefreshDriver(old110Fix)
-            precondition(foreground.preferredFrameRateRange == old109.preferredFrameRateRange)
+            precondition(old109.preferredFrameRateRange == old110Fix.preferredFrameRateRange)
             precondition(foreground.preferredFrameRateRange == old110Fix.preferredFrameRateRange)
+            precondition(foreground.preferredFrameRateRange.maximum == Float(min(80, maximum)))
             for requested in [60, 80, 90, 120] {
                 let demo = CADisplayLink()
                 DemoFrameRatePreference.configureForegroundRequest(demo, targetFrameRate: requested, minimumFrameRateWhenDisabled: 30)
@@ -144,7 +142,7 @@ struct PageRefreshIsolationTests {
         DemoFrameRatePreference.setEnabled(false)
         let compatibility = CADisplayLink()
         ForegroundRefreshHarness.configureRefreshDriver(compatibility)
-        precondition(compatibility.preferredFrameRateRange.maximum == 120, "Foreground OFF must not change compatibility PiP's legacy request")
+        precondition(compatibility.preferredFrameRateRange == .default, "Detection mode suppresses legacy requests")
         ForegroundRefreshHarness.usesIOS15NativeContentRefresh = true
         let nativeContent = CADisplayLink()
         ForegroundRefreshHarness.configureRefreshDriver(nativeContent)
@@ -157,28 +155,42 @@ struct PageRefreshIsolationTests {
         precondition(nativeForeground.preferredFrameRateRange.maximum == 120)
         for maximum in [60, 120] {
             UIScreen.main.maximumFramesPerSecond = maximum
-            for enabled in [false, true] {
-                ForegroundRefreshHarness.requestsTrialBackground120 = enabled
+            for background120 in [false, true] {
+                ForegroundRefreshHarness.requestsTrialBackground120 = background120
                 for pageEnabled in [false, true] {
                     DemoFrameRatePreference.setEnabled(pageEnabled)
                     UIApplication.shared.applicationState = .active
                     let foreground = CADisplayLink()
                     ForegroundRefreshHarness.configureRefreshDriver(foreground)
                     let target = Float(min(maximum, pageEnabled ? 120 : 80))
-                    precondition(foreground.preferredFrameRateRange == CAFrameRateRange(minimum: target, maximum: target, preferred: target), "Trial must not change the App foreground policy")
+                    precondition(foreground.preferredFrameRateRange == CAFrameRateRange(minimum: target, maximum: target, preferred: target), "All foreground pages must follow the 80 Hz cap when off")
                     UIApplication.shared.applicationState = .background
-                    let background = CADisplayLink()
-                    ForegroundRefreshHarness.configureRefreshDriver(background)
+                    let link = CADisplayLink()
+                    ForegroundRefreshHarness.configureRefreshDriver(link)
                     let requested = Float(min(120, maximum))
-                    let expected = enabled ? CAFrameRateRange(minimum: requested, maximum: requested, preferred: requested) : .default
-                    precondition(background.preferredFrameRateRange == expected)
+                    let expected = background120 && pageEnabled ? CAFrameRateRange(minimum: requested, maximum: requested, preferred: requested) : .default
+                    precondition(link.preferredFrameRateRange == expected)
                 }
             }
         }
-        ForegroundRefreshHarness.requestsTrialBackground120 = false
         UIScreen.main.maximumFramesPerSecond = 120
+        DemoFrameRatePreference.setEnabled(true)
+        UIApplication.shared.applicationState = .active
+        let runtime = TrialDriverHarness()
+        let foregroundLink = runtime.link
+        ForegroundRefreshHarness.requestsTrialBackground120 = true
+        runtime.handleTrialBackgroundChange()
+        precondition(runtime.link === foregroundLink, "Do not restart the foreground driver")
+        UIApplication.shared.applicationState = .background
+        runtime.handleAppDidEnterBackground()
+        let high = runtime.link
+        precondition(high !== foregroundLink && high.preferredFrameRateRange.preferred == 120)
+        ForegroundRefreshHarness.requestsTrialBackground120 = false
+        runtime.handleTrialBackgroundChange()
+        precondition(runtime.link !== high && runtime.link.preferredFrameRateRange == .default)
+        print("PASS: Apply keeps the foreground driver; background entry applies the preset and switching back clears the strict range")
         ForegroundRefreshHarness.usesIOS15NativeContentRefresh = false
-        print("PASS: background120 trial changes only the eligible background request, not App foreground ON/OFF")
+        print("PASS: detection overrides explicit and automatic background requests")
         print("PASS: iOS15 native content policy leaves background link unconfigured; foreground ON policy unchanged")
         print("PASS: page-only setting and notification never change the legacy PiP preference")
         print("PASS: foreground OFF matches v1.0.9 and v1.1.0fix production fields across hardware limits and idle/scroll targets")

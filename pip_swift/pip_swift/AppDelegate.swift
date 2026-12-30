@@ -16,10 +16,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         DiagnosticsResetManager.stopDiagnosticsIfDebugModeDisabled()
         AppDebugLogger.trimOnLaunch()
         AppDebugLogger.registerBackgroundFlush()
+        PiPWidgetPublisher.recoverPreviousWindow()
         CacheCleanupManager.cleanOnLaunch()
         GeneratedPiPVideoCache.prepareForLaunch()
         KeepAliveModeText.migrateDefaultToLowPowerPiPIfNeeded()
         LightweightRuntimeDiagnostics.start()
+        FrameStutterMonitor.startIfNeeded()
         KeepAliveNotificationTester.sanitizeOnLaunch()
         PiPShortcutRuntimeRegistration.warmUpProviderIfAvailable()
         if AppDebugLogger.isDebugModeEnabled {
@@ -30,6 +32,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             ProcessTerminationDiagnostics.prepareForLaunch()
         }
         return true
+    }
+
+    func applicationProtectedDataDidBecomeAvailable(_ application: UIApplication) {
+        PiPWidgetPublisher.recoverPreviousWindow()
     }
 
     func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {

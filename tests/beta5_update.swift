@@ -4,12 +4,27 @@ import Foundation
 struct UpdateTests {
     static func main() {
         let version = "1.1.1"
-        let names = ["GlobalRefresh_1.1.1_2026100902_unsigned.ipa", "GlobalRefresh_1.1.1_2026100901_unsigned.ipa",
-                     "GlobalRefresh_1.1.1beta3_2026111801_unsigned.ipa", "old_2026111901_unsigned.ipa",
-                     "GlobalRefresh_1.1.1_2026-10099_unsigned.ipa", "GlobalRefresh_1.1.1_2026111801_signed.ipa"]
-        let build = AppUpdateChecker.publishedBuild(for: version, assetNames: names)
+        let names = ["GlobalRefresh_1.1.1_2026100902_普通版.ipa", "GlobalRefresh_1.1.1_2026100901_普通版.ipa",
+                     "GlobalRefresh_1.1.1beta3_2026111801_普通版.ipa", "old_2026111901_普通版.ipa",
+                     "GlobalRefresh_1.1.1_2026-10099_普通版.ipa", "GlobalRefresh_1.1.1_2026111801_signed.ipa"]
+        let build = AppUpdateChecker.publishedBuild(for: version, assetNames: names)?.number
         precondition(build == 2026100902 && AppUpdateChecker.publishedBuild(for: version, assetNames: []) == nil)
+        let candidate = "1.1.3beta20"
+        let next = AppUpdateChecker.publishedBuild(for: "v" + candidate, assetNames: [
+            "GlobalRefresh_1.1.3beta20_2026122510_普通版.ipa",
+            "GlobalRefresh_1.1.3beta20_2026122510_Widgets.ipa",
+            "GlobalRefresh_1.1.3beta20_2026122510_Widgets-Compat.ipa",
+            "GlobalRefresh_1.1.3beta20_2026122511_Widgets.ipa", "GlobalRefresh_1.1.3beta20_2026122512_组件版.ipa",
+            "GlobalRefresh_1.1.3beta20_2026122513_unsigned.ipa", "SHA256SUMS"
+        ])?.number
+        precondition(next == 2026122512)
         for (v, b, local, installed, expected): (String, Int?, String, String?, Bool) in [
+            (candidate, next, candidate, "2026122509", true),
+            (candidate, next, candidate, "2026122510", true),
+            (candidate, next, candidate, "2026122512", false),
+            (candidate, next, "1.1.3beta9", "2026122501", true),
+            (candidate, next, "1.1.2", "2026112101", true),
+            (candidate, next, "1.1.3", "2026122501", false),
             (version, build, version, "2026100901", true), (version, build, version, "2026100902", false),
             (version, build, version, "2026100903", false), (version, nil, version, "2026100901", false),
             ("1.1.1", nil, "1.1.0fix", nil, true), ("1.1.2beta5", nil, "1.1.2beta4", nil, true),
@@ -31,7 +46,7 @@ struct UpdateTests {
         precondition(view.isCheckingForUpdate && view.presented == 0 && !view.hasUpdateCheckFailed)
         let url = URL(fileURLWithPath: "/")
         let info = AppUpdateInfo(version: version, build: build, notes: "", releaseURL: url,
-                                 releaseNotes: [], cloudDriveURL: url, githubReleasesURL: url)
+                                 releaseNotes: [], cloudDriveURL: url)
         second.finish(.success(info))
         first.finish(.success(nil))
         precondition(!view.isCheckingForUpdate && view.hasCompletedUpdateCheck && view.presented == 0)

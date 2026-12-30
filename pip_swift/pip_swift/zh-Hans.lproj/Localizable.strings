@@ -61,3 +61,9 @@
 "${applicationName} shrink floating window" = "${applicationName}缩小悬浮窗";
 "${applicationName} stop floating window" = "${applicationName}关闭悬浮窗";
 "${applicationName} close floating window" = "${applicationName}关闭画中画";
+"开启灵动岛" = "开启灵动岛";
+"刷新灵动岛" = "刷新灵动岛";
+"关闭灵动岛" = "关闭灵动岛";
+"按当前显示设置开启灵动岛，不启动悬浮窗。" = "按当前显示设置开启灵动岛，不启动悬浮窗。";
+"更新灵动岛数据，未开启时自动开启。" = "更新灵动岛数据，未开启时自动开启。";
+"结束当前灵动岛，不关闭悬浮窗。" = "结束当前灵动岛，不关闭悬浮窗。";
