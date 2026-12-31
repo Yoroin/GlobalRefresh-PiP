@@ -231,7 +231,7 @@ enum LiveSession {
             }
         } else if Date().timeIntervalSince(lastLog) >= 30 {
             lastLog = Date()
-            Diagnostics.write("Live update id=\(item.id.prefix(8)) pip=\(snapshot.started != nil) state=\(item.activityState) metric=\(snapshot.liveMetric.rawValue)")
+            Diagnostics.write("Live update id=\(item.id.prefix(8)) pip=\(snapshot.started != nil) state=\(item.activityState) metric=\(snapshot.liveMetric.rawValue) hz=\(snapshot.hz.map(String.init) ?? "nil")")
         }
     }
 }

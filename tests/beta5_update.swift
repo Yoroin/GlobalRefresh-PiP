@@ -17,10 +17,10 @@ struct UpdateTests {
             "GlobalRefresh_1.1.3beta20_2026122511_Widgets.ipa", "GlobalRefresh_1.1.3beta20_2026122512_组件版.ipa",
             "GlobalRefresh_1.1.3beta20_2026122513_unsigned.ipa", "SHA256SUMS"
         ])?.number
-        precondition(next == 2026122512)
+        precondition(next == 2026122510)
         for (v, b, local, installed, expected): (String, Int?, String, String?, Bool) in [
             (candidate, next, candidate, "2026122509", true),
-            (candidate, next, candidate, "2026122510", true),
+            (candidate, next, candidate, "2026122510", false),
             (candidate, next, candidate, "2026122512", false),
             (candidate, next, "1.1.3beta9", "2026122501", true),
             (candidate, next, "1.1.2", "2026112101", true),

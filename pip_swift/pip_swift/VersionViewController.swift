@@ -67,16 +67,11 @@ struct AppUpdateInfo {
     let releaseURL: URL
     let releaseNotes: [String]
     let cloudDriveURL: URL
-    var package: AppUpdateChecker.Package = AppUpdateChecker.installedPackage
+    let package = AppUpdateChecker.installedPackage
 
     var latestVersion: String { build.map { "\(version) (\($0))" } ?? version }
 
     var downloadHint: String {
-        if package != AppUpdateChecker.installedPackage {
-            return package == .widget
-                ? L10n.text("本次仅提供组件版，自签要求较高。", "Only the widget edition is available. Extra signing setup is required.")
-                : L10n.text("本次仅提供普通版，不含小组件和实时活动。", "Only the standard edition is available, without widgets or Live Activities.")
-        }
         if package == .widget {
             return L10n.text("GitHub 选「组件版」，夸克选「组件版（自签要求较高）」。", "Choose 组件版 on GitHub or 组件版（自签要求较高） on Quark Drive.")
         }
@@ -109,10 +104,8 @@ enum AppUpdateChecker {
     }
 
     private static let updateRepository = "Yoroin/GlobalRefresh-PiP"
-    private static let latestReleaseAPI = URL(
-        string: "https://api.github.com/repos/\(updateRepository)/releases/latest"
-    )!
-    private static let allReleasesAPI = URL(
+    // A newer release of the other edition must not hide our last update.
+    static let releasesAPI = URL(
         string: "https://api.github.com/repos/\(updateRepository)/releases?per_page=100"
     )!
     private static let cloudDriveURL = URL(string: "https://pan.quark.cn/s/566f43fc44bb")!
@@ -127,19 +120,15 @@ enum AppUpdateChecker {
     #else
     static let installedPackage = Package.standard
     #endif
-    static let skippedVersionKey = "globalRefresh.updateCheck.skippedVersion"
+    private static let sharedSkipKey = "globalRefresh.updateCheck.skippedVersion"
+    static let skippedVersionKey = sharedSkipKey + (installedPackage == .widget ? ".widgets" : ".standard")
 
     static func migrateSkippedVersion(in defaults: UserDefaults) {
-        let legacy = skippedVersionKey + ".widgets"
-        guard let skipped = defaults.string(forKey: legacy) else { return }
+        guard let skipped = defaults.string(forKey: sharedSkipKey) else { return }
         if defaults.string(forKey: skippedVersionKey) == nil {
             defaults.set(skipped, forKey: skippedVersionKey)
         }
-        defaults.removeObject(forKey: legacy)
-    }
-
-    static func endpoint(includePrereleases: Bool) -> URL {
-        includePrereleases ? allReleasesAPI : latestReleaseAPI
+        defaults.removeObject(forKey: sharedSkipKey)
     }
     private static let updateSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -154,8 +143,7 @@ enum AppUpdateChecker {
         includePrereleases: Bool = false,
         completion: @escaping (Result<AppUpdateInfo?, Error>) -> Void
     ) -> URLSessionDataTask? {
-        let endpoint = endpoint(includePrereleases: includePrereleases)
-        guard var endpointComponents = URLComponents(url: endpoint, resolvingAgainstBaseURL: false),
+        guard var endpointComponents = URLComponents(url: releasesAPI, resolvingAgainstBaseURL: false),
               let requestURL = {
                   endpointComponents.queryItems = (endpointComponents.queryItems ?? []) + [
                       URLQueryItem(name: "_gr_cache_buster", value: UUID().uuidString)
@@ -206,9 +194,7 @@ enum AppUpdateChecker {
     static func availableUpdate(from data: Data, includePrereleases: Bool,
                                 localVersion: String, localBuild: String?) throws -> AppUpdateInfo? {
         let decoder = JSONDecoder()
-        let releases = try includePrereleases
-            ? decoder.decode([Release].self, from: data)
-            : [decoder.decode(Release.self, from: data)]
+        let releases = try decoder.decode([Release].self, from: data)
         var newest: AppUpdateInfo?
         for release in releases where !release.isDraft {
             let tag = release.tagName
@@ -224,8 +210,7 @@ enum AppUpdateChecker {
                 localVersion: current.version, localBuild: current.build.map(String.init)) { continue }
             let body = release.body ?? ""
             newest = AppUpdateInfo(version: version, build: build.number, notes: body, releaseURL: release.htmlURL,
-                                   releaseNotes: releaseNotes(from: body), cloudDriveURL: cloudDriveURL,
-                                   package: build.package)
+                                   releaseNotes: releaseNotes(from: body), cloudDriveURL: cloudDriveURL)
         }
         return newest
     }
@@ -249,15 +234,11 @@ enum AppUpdateChecker {
         for name in assetNames {
             let lower = name.lowercased()
             guard lower.hasPrefix(prefix),
-                  let package = Package(rawValue: String(lower.dropFirst(prefix.count + 10))) else { continue }
+                  String(lower.dropFirst(prefix.count + 10)) == installedPackage.rawValue else { continue }
             let digits = lower.dropFirst(prefix.count).prefix(10)
             guard digits.utf8.allSatisfy({ (48...57).contains($0) }), let number = Int(digits) else { continue }
-            // Pick the shared build first. Edition is only a download hint for that build.
-            if let current = latest {
-                if number < current.number { continue }
-                if number == current.number && package != installedPackage { continue }
-            }
-            latest = (number, package)
+            if let current = latest, current.number >= number { continue }
+            latest = (number, installedPackage)
         }
         return latest
     }
@@ -813,6 +794,26 @@ enum AppChangelogCatalog {
     }
 
     static var latest: AppChangelogSection {
+        #if SELF_ISLAND
+        let items = [
+            L10n.text("修复部分场景下开启悬浮窗后，灵动岛无法正常显示的问题。", "Fixed an issue that could prevent the Live Activity from appearing in the Dynamic Island after the floating window opened."),
+            L10n.text("修复悬浮窗收至屏幕侧边或调整至 0.1 pt 后，灵动岛可能无法获取刷新率的问题。", "Fixed missing refresh rate readings in the Dynamic Island when the floating window was tucked to the side or set to 0.1 pt."),
+            L10n.text("优化检查更新机制，后续仅接收组件版的更新提醒。", "You will now only see updates for the widget edition."),
+            L10n.text("优化「跳过本次更新」逻辑，组件版单独记录已跳过的更新。", "The widget edition now tracks skipped updates separately.")
+        ]
+        #else
+        let items = [
+            L10n.text("优化检查更新机制，普通版与组件版现已独立检测更新，后续仅接收对应版本的更新提醒。", "The standard and widget editions now check for updates independently. You will only see updates for the installed edition."),
+            L10n.text("优化「跳过本次更新」逻辑，两个版本的跳过记录互不影响。", "Skipping an update in one edition no longer skips it in the other.")
+        ]
+        #endif
+        return AppChangelogSection(
+            version: versionTitle("1.1.3fix") + L10n.text("（27.1.1）", " (2027.1.1)"),
+            items: items
+        )
+    }
+
+    static var version113: AppChangelogSection {
         let commonItems = [
             L10n.text("首页新增「刷新策略」，支持在 1.1.0fix 和 1.1.2 两套预设之间切换。两套预设均支持悬浮窗共存，并保留了对无法熄屏问题的修复。", "Use Refresh Strategy on the Home tab to switch between the 1.1.0fix and 1.1.2 presets. Both support PiP coexistence and retain the fix for the screen not turning off."),
             L10n.text("重构首页修改悬浮窗样式，可自定义时间、秒数、毫秒及上下行网速的显示。", "Redesigned the floating window style editor on the Home tab. Choose whether to show the time, seconds, milliseconds, and upload and download speeds."),
@@ -1280,6 +1281,7 @@ final class ChangelogViewController: UIViewController {
 
         let stackView = UIStackView(arrangedSubviews: [
             makeSection(section: AppChangelogCatalog.latest),
+            makeSection(section: AppChangelogCatalog.version113),
             makeSection(section: AppChangelogCatalog.version112),
             makeSection(section: AppChangelogCatalog.version111),
             makeSection(section: AppChangelogCatalog.version110Fix),

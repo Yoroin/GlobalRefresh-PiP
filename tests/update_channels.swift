@@ -14,7 +14,7 @@ struct ChannelTests {
 
     static func select(_ items: [[String: Any]], beta: Bool, local: String = "1.1.3",
                        build: String = "2026123014") throws -> AppUpdateInfo? {
-        let data = try JSONSerialization.data(withJSONObject: beta ? items as Any : items[0] as Any)
+        let data = try JSONSerialization.data(withJSONObject: items)
         return try AppUpdateChecker.availableUpdate(from: data, includePrereleases: beta,
                                                     localVersion: local, localBuild: build)
     }
@@ -39,12 +39,11 @@ struct ChannelTests {
                 var combined = shared(normal, widget, ascii: ascii)
                 for _ in 0..<2 {
                     let result = try select([combined], beta: beta, build: old)
-                    if normal == old && widget == old {
+                    if (widgets ? widget : normal) == old {
                         precondition(result == nil)
                     } else {
                         precondition(result?.build == Int(new))
-                        let chooseWidget = widget == normal ? widgets : widget > normal
-                        precondition(result?.package == (chooseWidget ? .widget : .standard))
+                        precondition(result?.package == (widgets ? .widget : .standard))
                         precondition(result?.releaseURL.absoluteString == base + "v1.1.3")
                         precondition(result?.releaseNotes == ["公共", "需要安装组件版（较为繁琐）", "组件"])
                         precondition(result?.cloudDriveURL.absoluteString == "https://pan.quark.cn/s/566f43fc44bb")
@@ -69,18 +68,50 @@ struct ChannelTests {
         let prefs = UserDefaults(suiteName: name)!
         defer { prefs.removePersistentDomain(forName: name) }
         let key = AppUpdateChecker.skippedVersionKey
-        precondition(key == "globalRefresh.updateCheck.skippedVersion")
-        prefs.set("old", forKey: key + ".widgets")
+        let legacy = "globalRefresh.updateCheck.skippedVersion"
+        let other = legacy + (widgets ? ".standard" : ".widgets")
+        precondition(key == legacy + (widgets ? ".widgets" : ".standard"))
+        prefs.set("other", forKey: other)
+        prefs.set("old", forKey: legacy)
         AppUpdateChecker.migrateSkippedVersion(in: prefs)
-        precondition(prefs.string(forKey: key) == "old" && prefs.object(forKey: key + ".widgets") == nil)
+        precondition(prefs.string(forKey: key) == "old" && prefs.object(forKey: legacy) == nil)
         prefs.set("new", forKey: key)
-        prefs.set("old", forKey: key + ".widgets")
+        prefs.set("old", forKey: legacy)
         AppUpdateChecker.migrateSkippedVersion(in: prefs)
-        precondition(prefs.string(forKey: key) == "new" && prefs.object(forKey: key + ".widgets") == nil)
+        precondition(prefs.string(forKey: key) == "new" && prefs.object(forKey: legacy) == nil)
+        precondition(prefs.string(forKey: other) == "other")
     }
 
     static func main() throws {
         migration()
+        let original = shared("2026123106", "2026123106", ascii: true)
+        var supplemented = original
+        supplemented["assets"] = (original["assets"] as! [[String: String]]) + [[
+            "name": "GlobalRefresh_1.1.3fix_2027010109_widgets.ipa",
+            "label": "GlobalRefresh_1.1.3fix_2027010109_组件版.ipa", "state": "uploaded"
+        ]]
+        let standard114 = ["name": "GlobalRefresh_1.1.4_2027010202_standard.ipa",
+                           "label": "GlobalRefresh_1.1.4_2027010202_普通版.ipa", "state": "uploaded"]
+        let widget114 = ["name": "GlobalRefresh_1.1.4_2027010201_widgets.ipa",
+                         "label": "GlobalRefresh_1.1.4_2027010201_组件版.ipa", "state": "uploaded"]
+        for beta in [false, true] {
+            let same = try select([supplemented], beta: beta, build: "2026123106")
+            precondition(same == nil)
+            for assets in [[standard114], [widget114], [standard114, widget114], [widget114, standard114]] {
+                var next = item("v1.1.4", "", prerelease: false)
+                next["assets"] = assets
+                for rows in [[supplemented, next], [next, supplemented]] {
+                    let result = try select(rows, beta: beta, local: "1.1.3fix", build: "2027010109")
+                    if assets.contains(widgets ? widget114 : standard114) {
+                        precondition(result?.version == "1.1.4" && result?.build == (widgets ? 2027010201 : 2027010202))
+                        precondition(result?.package == AppUpdateChecker.installedPackage)
+                    } else {
+                        precondition(result == nil)
+                    }
+                }
+            }
+        }
+        print("PASS: v1.1.3 supplement ignored; 1.1.3fix to v1.1.4, single and paired assets, beta on/off")
         let standard = "GlobalRefresh_1.1.3_2026123105_普通版.ipa"
         let widget = "GlobalRefresh_1.1.3_2026123105_组件版.ipa"
         let regular = item("v1.1.3", standard, prerelease: false)
@@ -97,14 +128,17 @@ struct ChannelTests {
                        item("v1.1.4", standard, prerelease: false), retired]
         for beta in [false, true] {
             try sharedUpdates(beta: beta)
-            let endpoint = AppUpdateChecker.endpoint(includePrereleases: beta).path
-            precondition(endpoint.hasSuffix("/latest") == !beta)
+            precondition(AppUpdateChecker.releasesAPI.path.hasSuffix("/releases"))
             for file in [standard, widget] {
                 let only = item("v1.1.3", file, prerelease: false)
                 let answer = try select([only], beta: beta, local: "1.1.2")
+                if widgets != (file == widget) {
+                    precondition(answer == nil)
+                    continue
+                }
                 precondition(answer?.build == 2026123105 && answer?.releaseNotes == ["例子"])
                 precondition(answer?.package == (file == standard ? .standard : .widget))
-                precondition(answer?.downloadHint.contains("本次仅提供") == (widgets != (file == widget)))
+                precondition(answer?.downloadHint.contains(widgets ? "组件版" : "普通版") == true)
                 for local in ["2026123105", "2026123106"] {
                     let update = try select([only], beta: beta, build: local)
                     precondition(update == nil)
@@ -117,12 +151,25 @@ struct ChannelTests {
         }
         for list in [[retired, preview, future, regular], [regular, future, preview, retired]] {
             let result = try select(list, beta: true)
-            precondition(result?.version == "1.1.4" && result?.package == .standard)
+            precondition(widgets ? result == nil : result?.version == "1.1.4")
         }
         let enabled = try select([preview, regular], beta: true)
         let disabled = try select([preview], beta: false)
         let none = try select([], beta: true)
-        precondition(enabled?.version == "1.1.4beta1" && disabled == nil && none == nil)
-        print("PASS: \(widgets ? "widget" : "standard") shared release, single-package fallback, both labels, beta opt-in, skips")
+        precondition(widgets ? enabled == nil : enabled?.version == "1.1.4beta1")
+        precondition(disabled == nil && none == nil)
+        let suffix = widgets ? "组件版" : "普通版"
+        let other = widgets ? "普通版" : "组件版"
+        let fix = item("v1.1.3fix", "GlobalRefresh_1.1.3fix_2027010102_\(suffix).ipa", prerelease: false)
+        let newer = item("v1.1.4", "GlobalRefresh_1.1.4_2027010201_\(other).ipa", prerelease: false)
+        let betaOnly = item("v1.1.5beta1", "GlobalRefresh_1.1.5beta1_2027010301_\(suffix).ipa", prerelease: true)
+        for rows in [[newer, fix, betaOnly], [betaOnly, fix, newer]] {
+            let stable = try select(rows, beta: false, build: "2026123106")
+            let beta = try select(rows, beta: true, build: "2026123106")
+            let installed = try select(rows, beta: false, local: "1.1.3fix", build: "2027010102")
+            precondition(stable?.version == "1.1.3fix" && stable?.build == 2027010102)
+            precondition(beta?.version == "1.1.5beta1" && installed == nil)
+        }
+        print("PASS: \(widgets ? "widget" : "standard") isolated assets, mixed releases, fix, labels, beta opt-in, skips")
     }
 }

@@ -98,6 +98,29 @@ struct NativePostStartTests {
         let controller = AVPictureInPictureController(contentSource: .init())
         controller.platformAdapter = adapter
         controller.isPictureInPictureActive = true
+        let island = PiPCoexistenceExperiment()
+        var callbacks = 0
+        island.onPostStartStateApplied = { callbacks += 1 }
+        island.schedulePostStartUpdateIfRequested(controller: controller, useNativePostStart: true, liveActivityReady: true)
+        pump(0.1)
+        precondition(PCESendCount(proxy) == 0 && callbacks == 0)
+        island.restore()
+        pump(0.4)
+        precondition(PCESendCount(proxy) == 0 && callbacks == 0)
+        let islandAdapter = PCEMakeAdapter()!
+        let islandProxy = PCEMakeProxy(4)!
+        PCESetDelegate(islandProxy, islandAdapter)
+        let original = AVPictureInPictureController(contentSource: .init())
+        original.platformAdapter = islandAdapter
+        original.isPictureInPictureActive = true
+        island.schedulePostStartUpdateIfRequested(controller: original, useNativePostStart: true, liveActivityReady: true)
+        pump(0.65)
+        precondition(PCEType(islandProxy) == 6 && PCESendCount(islandProxy) == 1 && callbacks == 1)
+        pump(0.6)
+        precondition(PCESendCount(islandProxy) == 1 && callbacks == 1)
+        island.restore()
+        precondition(PCEType(islandProxy) == 4)
+        print("PASS: island-ready early transition, cancellation and single completion callback")
         let canceled = PiPCoexistenceExperiment()
         canceled.schedulePostStartUpdateIfRequested(controller: controller, useNativePostStart: true)
         canceled.restore()

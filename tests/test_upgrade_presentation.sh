@@ -12,6 +12,7 @@ rg -qF 'Text(AppChangelogCatalog.versionTitle(L10n.versionDisplay))' "$ROOT/pip_
 rg -qF 'version: L10n.text("1.1.1（26.10.9）"' "$SOURCE"
 rg -qF 'let showsUpgradePreview = AppChangelogCatalog.latest.showsUpgradePreview' "$SOURCE"
 rg -qF 'makeSection(section: AppChangelogCatalog.version112)' "$SOURCE"
+rg -qF 'makeSection(section: AppChangelogCatalog.version113)' "$SOURCE"
 if rg -q 'makeSection\(section: AppChangelogCatalog\.beta' "$SOURCE"; then exit 1; fi
 rg -qF '优化 上次关闭时间 显示逻辑' "$SOURCE"
 PREVIEW="$(sed -n '/private struct PiPUpgradePreviewState/,/final class LatestChangelogViewController/p' "$SOURCE")"
@@ -55,12 +56,20 @@ enum L10n {
     static var english = false
     static func text(_ zh: String, _ en: String) -> String { english ? en : zh }
 }
-let latest = AppChangelogCatalog.latest
+let fix = AppChangelogCatalog.latest
+let latest = AppChangelogCatalog.version113
 let stable = AppChangelogCatalog.version112
+precondition(!fix.showsUpgradePreview && fix.displayItems == fix.items)
+precondition(fix.items.suffix(2).first?.contains("检查更新") == true)
+precondition(fix.items.last?.contains("跳过本次更新") == true)
 #if SELF_ISLAND
+precondition(fix.items.count == 4 && fix.items[0].contains("灵动岛") && fix.items[1].contains("0.1 pt"))
+precondition(fix.version == "1.1.3fix组件版（27.1.1）")
 precondition(AppChangelogCatalog.versionTitle("1.1.3") == "1.1.3组件版")
 precondition(latest.version == "1.1.3组件版（26.12.31）")
 #else
+precondition(fix.items.count == 2 && !fix.items.contains { $0.contains("灵动岛") })
+precondition(fix.version == "1.1.3fix（27.1.1）")
 precondition(AppChangelogCatalog.versionTitle("1.1.3") == "1.1.3")
 precondition(latest.version == "1.1.3（26.12.31）")
 #endif
@@ -76,10 +85,18 @@ for (item, token) in zip(latest.items, keywords) {
     precondition(item.contains(token))
 }
 L10n.english = true
-let translated = AppChangelogCatalog.latest
+let translated = AppChangelogCatalog.version113
+let translatedFix = AppChangelogCatalog.latest
+precondition(translatedFix.items.count == fix.items.count)
+precondition(translatedFix.items.suffix(2).first?.contains("updates") == true)
+precondition(translatedFix.items.last?.lowercased().contains("skip") == true)
 #if SELF_ISLAND
+precondition(translatedFix.items[0].contains("Dynamic Island") && translatedFix.items[1].contains("0.1 pt"))
+precondition(translatedFix.version == "1.1.3fix Widget Edition (2027.1.1)")
 precondition(translated.version == "1.1.3 Widget Edition (2026.12.31)")
 #else
+precondition(!translatedFix.items.contains { $0.contains("Dynamic Island") })
+precondition(translatedFix.version == "1.1.3fix (2027.1.1)")
 precondition(translated.version == "1.1.3 (2026.12.31)")
 #endif
 precondition(translated.items.count == latest.items.count)

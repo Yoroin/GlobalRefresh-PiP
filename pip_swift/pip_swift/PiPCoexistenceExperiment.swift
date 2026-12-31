@@ -686,6 +686,7 @@ final class PiPCoexistenceExperiment {
     }
 
     static let postStartTransitionDelay: TimeInterval = 1
+    private var sessionTransitionDelay = PiPCoexistenceExperiment.postStartTransitionDelay
 
     private weak var adapter: NSObject?
     private weak var proxy: NSObject?
@@ -834,8 +835,10 @@ final class PiPCoexistenceExperiment {
     }
 
     func schedulePostStartUpdateIfRequested(controller: AVPictureInPictureController, useNativePostStart: Bool = false,
+                                           liveActivityReady: Bool = false,
                                            isSessionEligible: @escaping () -> Bool = { true }) {
         guard controller.isPictureInPictureActive else { return }
+        sessionTransitionDelay = liveActivityReady ? 0.3 : Self.postStartTransitionDelay
         if useNativePostStart {
             guard preparationID == nil || preparationController !== controller else { return }
             if adapter != nil { restore() }
@@ -887,7 +890,7 @@ final class PiPCoexistenceExperiment {
         if PiPHiddenReferenceMode.suppressesRefreshDriver {
             beginReferenceStartupProtection(isStillActive: isStillActive)
         }
-        schedulePostStartTransition(isStillActive: isStillActive)
+        schedulePostStartTransition(delay: sessionTransitionDelay, isStillActive: isStillActive)
     }
 
     private func prepareAfterNativeStart(controller: AVPictureInPictureController) -> Bool {

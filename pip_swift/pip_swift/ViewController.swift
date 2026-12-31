@@ -285,6 +285,53 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     private var playerLayer: AVPlayerLayer!
     private var pipController: AVPictureInPictureController!
     private let pipCoexistenceExperiment = PiPCoexistenceExperiment()
+    #if SELF_ISLAND
+    private weak var islandReadyController: AVPictureInPictureController?
+    private var islandHandoff: Task<Void, Never>?
+    private enum IslandHandoffState { case pending, waitingForForeground, completed }
+    private var islandHandoffState: IslandHandoffState = .pending
+
+    @objc private func interruptIslandHandoff() {
+        islandHandoff?.cancel()
+        islandHandoff = nil
+    }
+
+    private func resetIslandHandoff() {
+        interruptIslandHandoff()
+        islandHandoffState = .pending
+        islandReadyController = nil
+    }
+
+    private var islandPresentationReady: Bool {
+        guard #available(iOS 16.1, *) else { return false }
+        return UIDevice.current.userInterfaceIdiom == .phone &&
+            UIApplication.shared.applicationState == .active &&
+            !visibilityProtectedDataUnavailable && UIApplication.shared.isProtectedDataAvailable &&
+            SelfIsland.shared.enabled && SelfIsland.shared.ready
+    }
+
+    private func scheduleIslandHandoff() {
+        guard #available(iOS 16.1, *), islandPresentationReady,
+              islandHandoffState == .pending, islandHandoff == nil,
+              let original = islandReadyController, original === pipController,
+              original.isPictureInPictureActive, !original.isPictureInPictureSuspended,
+              let start = pipRuntimeStartedAt, wantsPiPActive, !isStoppingPiP,
+              let anchor = viewIfLoaded, anchor.window?.windowScene?.activationState == .foregroundActive else { return }
+        // Spend this foreground opportunity, not a lifetime retry budget.
+        islandHandoffState = .waitingForForeground
+        islandHandoff = Task { @MainActor [weak self, weak original, weak anchor] in
+            guard let self else { return }
+            defer { if !Task.isCancelled { self.islandHandoff = nil } }
+            guard !Task.isCancelled, let original, let anchor, self.islandPresentationReady,
+                  self.pipController === original, self.pipRuntimeStartedAt == start,
+                  self.wantsPiPActive, !self.isStoppingPiP else { return }
+            let completed = await IslandHandoff.run(anchor: anchor, original: original)
+            guard !Task.isCancelled, self.pipController === original, self.pipRuntimeStartedAt == start else { return }
+            if completed { self.islandHandoffState = .completed }
+            Diagnostics.write("Island handoff original=\(self.pipController === original && original.isPictureInPictureActive) suspended=\(original.isPictureInPictureSuspended)")
+        }
+    }
+    #endif
     private var isStoppingMaintainedControls = false
     private weak var lastMaintainedControlsController: AVPictureInPictureController?
     private weak var retiredNativeController: AVPictureInPictureController?
@@ -325,9 +372,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         let paused = shouldPauseBackgroundRefreshForVisibilityTrial
         if paused && lastVisibilityRefreshPause != true { clockOverlayView?.resetReadings() }
         #if SELF_ISLAND
-        if #available(iOS 16.1, *), pipRuntimeStartedAt != nil {
-            SelfIsland.shared.visibilityChanged(hidden: isPiPVisuallyHidden)
-        }
+        if #available(iOS 16.1, *) { updateIslandRateDemand() }
         #endif
         if detectionOnly {
             updateDetectionObserver()
@@ -390,8 +435,35 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     private var nativeContentDisplayLink: CADisplayLink?
     private var detectionOnly = !DemoFrameRatePreference.isHighRefreshEnabled
     #if SELF_ISLAND
-    private var hiddenIslandTier: ClockTier?
+    private var islandRateTier: ClockTier?
     private var lastIslandFrame = -Double.infinity
+
+    // Live Activities consume frame callbacks, not the label being rendered.
+    // Neither the height nor a side stash changes this demand.
+    @available(iOS 16.1, *)
+    private func updateIslandRateDemand() {
+        let requested = SelfIsland.shared.wantsRate && !isStoppingPiP
+            && !visibilityProtectedDataUnavailable && !isPiPSuspendedAtSide
+            && pipController?.isPictureInPictureActive == true
+        guard requested != (islandRateTier != nil) else { return }
+        islandRateTier = requested ? ClockTier(maximum: UIScreen.main.maximumFramesPerSecond) : nil
+        lastIslandFrame = -.infinity
+        if detectionOnly { updateDetectionObserver() }
+        AppDebugLogger.logRuntime("Island rate sampling=\(requested)")
+    }
+
+    private func observeIslandRate(_ link: CADisplayLink) {
+        guard islandRateTier != nil, !visibilityProtectedDataUnavailable,
+              !isStoppingPiP, link.timestamp > lastIslandFrame else { return }
+        if link.timestamp - lastIslandFrame > 0.8 { islandRateTier?.reset() }
+        lastIslandFrame = link.timestamp
+        let awaitingSample = islandRateTier?.current == nil
+        islandRateTier?.observe(timestamp: link.timestamp, target: link.targetTimestamp,
+                                backgroundDetection: detectionOnly && link === detectionObserver)
+        if awaitingSample, islandRateTier?.current != nil, #available(iOS 16.1, *) {
+            SelfIsland.shared.firstRateAvailable()
+        }
+    }
     #endif
     private var detectionObserver: CADisplayLink?
     private var lastDetectionTick = 0.0
@@ -790,19 +862,24 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         AppDebugLogger.logRuntime("Home viewDidLoad; new process/page initialization, not proof of termination cause")
         #if SELF_ISLAND
         if #available(iOS 16.1, *), SelfSignedPolicy.widgetInstalled {
-            SelfIsland.shared.readHz = { [weak self] in
-                guard let self else { return nil }
-                if !self.isPiPVisuallyHidden { return self.clockOverlayView?.currentHz }
-                guard !self.visibilityProtectedDataUnavailable, CACurrentMediaTime() - self.lastIslandFrame < 1 else { return nil }
-                return self.hiddenIslandTier?.current
-            }
-            SelfIsland.shared.hiddenRateDemandChanged = { [weak self] requested in
+            NotificationCenter.default.addObserver(self, selector: #selector(interruptIslandHandoff),
+                                                   name: UIApplication.willResignActiveNotification, object: nil)
+            SelfIsland.shared.readinessChanged = { [weak self] ready in
                 guard let self else { return }
-                self.hiddenIslandTier = requested ? ClockTier(maximum: UIScreen.main.maximumFramesPerSecond) : nil
-                self.lastIslandFrame = -.infinity
-                if self.detectionOnly { self.updateDetectionObserver() }
-                AppDebugLogger.logRuntime("Island hidden rate requested=\(requested)")
+                if ready {
+                    self.scheduleIslandHandoff()
+                } else {
+                    self.interruptIslandHandoff()
+                    self.islandHandoffState = .pending
+                }
             }
+            SelfIsland.shared.readHz = { [weak self] in
+                guard let self, !self.visibilityProtectedDataUnavailable, !self.isPiPSuspendedAtSide,
+                      !self.isStoppingPiP, self.pipController?.isPictureInPictureActive == true else { return nil }
+                guard CACurrentMediaTime() - self.lastIslandFrame < 1 else { return nil }
+                return self.islandRateTier?.current
+            }
+            SelfIsland.shared.rateDemandChanged = { [weak self] in self?.updateIslandRateDemand() }
             SelfIsland.shared.rateAvailabilityChanged = { [weak self] in self?.publishCurrentWidget(transition: false) }
             SelfIsland.shared.isSuspended = { [weak self] in self?.isPiPSuspendedAtSide ?? false }
             SelfIsland.shared.appear()
@@ -1626,7 +1703,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         let start = Date()
         pipRuntimeStartedAt = start
         #if SELF_ISLAND
-        if #available(iOS 16.1, *) { SelfIsland.shared.overlayChanged(start, hidden: isPiPVisuallyHidden) }
+        if #available(iOS 16.1, *) { SelfIsland.shared.overlayChanged(start) }
         #endif
         // Both didStart and the confirmed-active watchdog reach this session once.
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -1667,6 +1744,9 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         if wasPublished { PiPWidgetPublisher.reloadStatus() }
         widgetSourceScene = nil
         pipRuntimeStartedAt = nil
+        #if SELF_ISLAND
+        resetIslandHandoff()
+        #endif
         if pendingShortcutPiPStartRetry == nil { restoreQuickHideHeight() }
         #if SELF_ISLAND
         if #available(iOS 16.1, *) { SelfIsland.shared.overlayChanged(nil) }
@@ -3997,7 +4077,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
 
     private var canObserveDetection: Bool {
         #if SELF_ISLAND
-        if hiddenIslandTier != nil { return detectionOnly && !visibilityProtectedDataUnavailable && !isStoppingPiP }
+        if islandRateTier != nil { return detectionOnly && !visibilityProtectedDataUnavailable && !isStoppingPiP }
         #endif
         return detectionOnly && canObserveClock
     }
@@ -4041,10 +4121,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             return
         }
         #if SELF_ISLAND
-        if hiddenIslandTier != nil, detectionObserver == nil {
-            sampleDetection(link)
-            return
-        }
+        if islandRateTier != nil, !detectionOnly { observeIslandRate(link) }
         #endif
         guard detectionOnly, detectionObserver == nil, pipRuntimeStartedAt != nil else { return }
         sampleDetection(link)
@@ -4052,23 +4129,13 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
 
     private func sampleDetection(_ link: CADisplayLink) {
         #if SELF_ISLAND
-        // Share the normal driver or the existing adaptive observer without
-        // drawing the hidden PiP content.
-        if hiddenIslandTier != nil {
-            guard !visibilityProtectedDataUnavailable, !isStoppingPiP, link.timestamp > lastIslandFrame else { return }
-            if link.timestamp - lastIslandFrame > 0.8 { hiddenIslandTier?.reset() }
-            lastIslandFrame = link.timestamp
-            hiddenIslandTier?.observe(timestamp: link.timestamp, target: link.targetTimestamp,
-                                      backgroundDetection: detectionOnly && link === detectionObserver)
-            if detectionOnly { checkWidgetRecovery(frameTime: link.timestamp) }
-            return
-        }
+        if islandRateTier != nil { observeIslandRate(link) }
         #endif
+        if detectionOnly { checkWidgetRecovery(frameTime: link.timestamp) }
         guard canObserveClock, let clockOverlayView else {
-            if link === detectionObserver { stopDetectionObserver() }
+            if link === detectionObserver && !canObserveDetection { stopDetectionObserver() }
             return
         }
-        if detectionOnly { checkWidgetRecovery(frameTime: link.timestamp) }
         let background = link === detectionObserver || UIApplication.shared.applicationState == .background
         let tierChanged = clockOverlayView.observe(link, background: background)
         if let playerClock {
@@ -4333,6 +4400,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
                 let isSuspended = observed.isPictureInPictureSuspended
                 #if SELF_ISLAND
                 if #available(iOS 16.1, *) { SelfIsland.shared.suspensionChanged() }
+                if !isSuspended { self.scheduleIslandHandoff() }
                 #endif
                 self.logPiPControlsTrace(isSuspended ? "suspended" : "suspension cleared")
                 if isSuspended {
@@ -4564,6 +4632,9 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         wantsPiPActive = false
         updatePiPAutomaticStartPolicy()
         beginPiPTransition(expectedActive: false, reason: "stop smooth")
+        #if SELF_ISLAND
+        resetIslandHandoff()
+        #endif
         isStoppingPiP = true
         pendingPiPStartWorkItem?.cancel()
         pipStartTimeoutWorkItem?.cancel()
@@ -5871,6 +5942,9 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     }
 
     @objc private func handleProtectedDataWillBecomeUnavailable() {
+        #if SELF_ISLAND
+        interruptIslandHandoff()
+        #endif
         visibilityProtectedDataUnavailable = true
         cancelWidgetRetry()
         widgetRecovery.pendingUnlock = false
@@ -5913,6 +5987,9 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         logPiPControlsTrace("protected data available")
         samplePiPControls("unlock")
         updateVisibilityDrivenContentRefresh(reason: "protected data available")
+        #if SELF_ISLAND
+        scheduleIslandHandoff()
+        #endif
         AppDebugLogger.logRuntime("收到设备解锁事件：policy=\(currentKeepAlivePolicy.diagnosticsName)")
         deactivateLockScreenAudioBoostIfNeeded(reason: "protectedDataDidBecomeAvailable")
     }
@@ -5968,10 +6045,17 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     @objc private func handleDidBecomeActive() {
         if clockRecovery == .waitingForActive { resumeCorrectedClock() }
         #if SELF_ISLAND
+        if islandHandoffState == .waitingForForeground, islandHandoff == nil {
+            islandHandoffState = .pending
+        }
         if #available(iOS 16.1, *) { SelfIsland.shared.appear() }
         #endif
         repairControlsAfterTransition("foreground")
         visibilityProtectedDataUnavailable = !UIApplication.shared.isProtectedDataAvailable
+        #if SELF_ISLAND
+        scheduleIslandHandoff()
+        if #available(iOS 16.1, *), islandHandoff == nil { IslandHandoff.resumeCleanup() }
+        #endif
         if widgetRecovery.pendingUnlock && (widgetActive || isPiPSuspendedAtSide) {
             publishCurrentWidget(recoveryReason: "unlock")
         }
@@ -6031,6 +6115,10 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             startClockTimerIfNeeded()
         }
         updateAutoHiddenOverheadState(reason: "进入后台")
+        #if SELF_ISLAND
+        // The hidden window stops its clock, but an active rate display still needs background callbacks.
+        if detectionOnly, islandRateTier != nil { updateDetectionObserver() }
+        #endif
         updateDisplaySleepDiagnostics(reason: "进入后台保活", shouldLog: true)
     }
 
@@ -6140,6 +6228,11 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             self.maintainPiPControlsHidden(reason: "post-start state applied", controller: pictureInPictureController, resubmitAfterTransition: true)
             if pictureInPictureController === self.pipController {
                 self.logPiPControlsTrace("post-start state applied")
+                #if SELF_ISLAND
+                guard self.wantsPiPActive, !self.isStoppingPiP, !self.isStoppingMaintainedControls else { return }
+                self.islandReadyController = pictureInPictureController
+                self.scheduleIslandHandoff()
+                #endif
             }
         }
         logIOS15PiPStartupCheckpoint("didStart callback", controller: pictureInPictureController)
@@ -6214,7 +6307,12 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
             resizeClockWindow(size, action: action)
         }
         observePiPVisibilityAfterStart(pictureInPictureController)
-        pipCoexistenceExperiment.schedulePostStartUpdateIfRequested(controller: pictureInPictureController, useNativePostStart: usesIOS15NativeContentRefresh) { [weak self, weak pictureInPictureController] in
+        #if SELF_ISLAND
+        let prepareIsland = islandPresentationReady
+        #else
+        let prepareIsland = false
+        #endif
+        pipCoexistenceExperiment.schedulePostStartUpdateIfRequested(controller: pictureInPictureController, useNativePostStart: usesIOS15NativeContentRefresh, liveActivityReady: prepareIsland) { [weak self, weak pictureInPictureController] in
             guard let self, let pictureInPictureController else { return false }
             return self.pipController === pictureInPictureController && self.wantsPiPActive && !self.isStoppingPiP
                 && !self.shouldUsePlayerLayerPiPCompatibility && self.currentKeepAlivePolicy == .pipOnly
@@ -6255,6 +6353,9 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
 
     func pictureInPictureControllerWillStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         guard pictureInPictureController === pipController else { return }
+        #if SELF_ISLAND
+        resetIslandHandoff()
+        #endif
         controlsRepair?.cancel()
         if clockRecovery != .stopping { finishWidgetsOnExit() }
         logPiPControlsTrace("willStop")

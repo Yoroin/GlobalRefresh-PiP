@@ -40,11 +40,16 @@ final class SelfIsland: NSObject, ObservableObject {
     @Published private(set) var error: String?
     var readHz: (() -> Int?)?
     var isSuspended: (() -> Bool)?
-    var hiddenRateDemandChanged: ((Bool) -> Void)?
+    var rateDemandChanged: (() -> Void)?
     var rateAvailabilityChanged: (() -> Void)?
-    private var hidden = false
-    private var samplingHidden = false
-    private var ready = false
+    var readinessChanged: ((Bool) -> Void)?
+    private(set) var ready = false {
+        didSet {
+            guard ready != oldValue else { return }
+            rateDemandChanged?()
+            readinessChanged?(ready)
+        }
+    }
     private var foreground = false
     private var started: Date?
     private var timer: Timer?
@@ -78,16 +83,13 @@ final class SelfIsland: NSObject, ObservableObject {
         if enabled { reconfigure() }
     }
 
-    func overlayChanged(_ start: Date?, hidden: Bool = false) {
+    func overlayChanged(_ start: Date?) {
         started = start
-        self.hidden = start != nil && hidden
         if enabled { reconfigure() }
     }
 
-    func visibilityChanged(hidden: Bool) {
-        guard started != nil, self.hidden != hidden else { return }
-        self.hidden = hidden
-        if enabled && metric.isRefresh { reconfigure() }
+    var wantsRate: Bool {
+        enabled && ready && metric.isRefresh && started != nil
     }
 
     func suspensionChanged() {
@@ -96,16 +98,14 @@ final class SelfIsland: NSObject, ObservableObject {
         publish(force: true)
     }
 
-    private func updateHiddenSampling() {
-        let requested = enabled && started != nil && hidden && metric.isRefresh
-        guard requested != samplingHidden else { return }
-        samplingHidden = requested
-        hiddenRateDemandChanged?(requested)
+    var currentHz: Int? {
+        guard wantsRate else { return nil }
+        return readHz?()
     }
 
-    var currentHz: Int? {
-        guard enabled, metric.isRefresh, started != nil, !hidden || samplingHidden else { return nil }
-        return readHz?()
+    func firstRateAvailable() {
+        guard wantsRate, previous?.hz == nil else { return }
+        publish()
     }
 
     func recoverNetwork() {
@@ -158,7 +158,6 @@ final class SelfIsland: NSObject, ObservableObject {
     private func clear() {
         revision += 1
         enabled = false
-        updateHiddenSampling()
         ready = false
         UserDefaults.standard.set(false, forKey: Self.enabledKey)
         timer?.invalidate()
@@ -177,13 +176,12 @@ final class SelfIsland: NSObject, ObservableObject {
 
     // The clock advances in WidgetKit. No extra display link or synthetic Hz.
     private func reconfigure(fromIntent: Bool = false) {
-        updateHiddenSampling()
+        rateDemandChanged?()
         reconcileLocation()
         if !metric.isNetwork { counters = ClockTraffic(); latest = nil }
         timer?.invalidate()
         timer = nil
-        let needsRate = metric.isRefresh && (!hidden || samplingHidden)
-        let interval: TimeInterval = metric.isNetwork ? 1 : needsRate ? 2 : 40
+        let interval: TimeInterval = metric.isNetwork ? 1 : metric.isRefresh ? 2 : 40
         if metric.isNetwork || started != nil {
             let driver = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
                 self?.publish()
